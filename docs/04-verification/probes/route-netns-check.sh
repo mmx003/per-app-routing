@@ -52,7 +52,9 @@ table inet obs {
 }
 EOF
 cnt() { O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{printf "%s=%s ", n, $2}'; O nft reset counters table inet obs >/dev/null; echo; }
-load_mark() { T nft delete table inet pa 2>/dev/null; T nft -f - <<EOF
+NP=${PA_NFTPROBE:-}
+npcheck() { [ -n "$NP" ] && echo "  сверка Go: $(T "$NP" check pa grp "$CGP" 0x64; echo "код $?")"; }
+load_mark() { if [ -n "$NP" ]; then T "$NP" load pa grp "$CGP" 0x64 >/dev/null; return; fi; T nft delete table inet pa 2>/dev/null; T nft -f - <<EOF
 table inet pa {
   chain out {
     type route hook output priority mangle;
@@ -74,6 +76,7 @@ T ip rule add fwmark 0x64 lookup 100 pref 1000
 
 mkgroup; load_mark || { echo "правило метки не загрузилось - стоп"; exit 1; }
 T nft list table inet pa | grep -q cgroupv2 || { echo "правила метки нет в таблице - стоп"; exit 1; }
+echo "== 0. правило загрузил $([ -n "$NP" ] && echo "Go (google/nftables)" || echo nft): $(T nft list table inet pa | grep cgroupv2 | sed 's/^ *//')"
 echo "== 1. вне группы: идёт домашним шлюзом";                 echo "  $(png T ping -c2 -W1 203.0.113.1)";  echo "  счётчики: $(cnt)"
 echo "== 2. в группе, без masquerade: адрес источника";       echo "  $(png grp ping -c2 -W1 203.0.113.1)"; echo "  счётчики: $(cnt)"
 masq
@@ -92,6 +95,7 @@ echo "== 9. IPv6 с ip -6 rule";                               echo "  $(png grp
 INO1=$(stat -c %i "$SYS")
 rmdir "$SYS/pacheck-test"; asuser systemctl --user stop pacheck-hold.service pacheck.slice; sleep 1; mkgroup
 echo "== 10. slice пересоздан (inode $INO1 -> $(stat -c %i "$SYS")), правило не перезагружено"
-echo "  $(png grp ping -c2 -W1 203.0.113.1)"; echo "  счётчики: $(cnt)"
+echo "  $(png grp ping -c2 -W1 203.0.113.1)"; echo "  счётчики: $(cnt)"; npcheck
 load_mark
 echo "== 11. правило перезагружено";                          echo "  $(png grp ping -c2 -W1 203.0.113.1)"; echo "  счётчики: $(cnt)"
+npcheck

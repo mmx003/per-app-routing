@@ -1,0 +1,21 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: build (статический бинарник)
+        run: CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go tool golangci-lint run
+      - name: аудит зависимостей
+        run: go tool govulncheck ./...

@@ -8,16 +8,19 @@
 
 ## Сборка и гейты
 
-- Сборка: нет — стек Go (ADR-0004), скелета ещё нет
-- Проверка типов и статический анализ: нет
-- Линтер и формат: нет
-- Тесты: нет
-- Прогон в CI: нет
+- Сборка: `CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...` — статические бинарники (ADR-0004); Go 1.27, `GOTOOLCHAIN=local`
+- Проверка типов и статический анализ: `go vet ./...`
+- Линтер и формат: `go tool golangci-lint run` (`.golangci.yml`, версия в `go.mod`)
+- Тесты: `go test -race ./...`; root-проверки — `docs/04-verification/probes/`
+- Аудит зависимостей: `go tool govulncheck ./...`
+- Прогон в CI: `.github/workflows/ci.yml` — все гейты на push и PR
 
 ## Карта
 
 - `.cyborg/passport/` — Паспорт продукта «Зачем и для кого» — источник, из которого перенесены BRD и ADR корпуса
 - `docs/` — Корпус документации: BRD продукта, ADR, счётчики номеров; пути по ключам .docs_layout
+- `cmd/pa/` — команда утилиты; `cmd/pa-nftprobe/` — живая проверка правил nftables (root)
+- `internal/nftmark/` — правило метки slice группы в nftables и его сверка со slice (ADR-0001, пп. 4, 11)
 
 ## Правила
 

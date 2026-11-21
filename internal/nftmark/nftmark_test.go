@@ -1,0 +1,101 @@
+package nftmark
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
+	"github.com/google/nftables/userdata"
+)
+
+func TestLevel(t *testing.T) {
+	cases := map[string]uint32{
+		"user.slice/user-1000.slice/user@1000.service/g.slice":  4,
+		"/user.slice/user-1000.slice/user@1000.service/g.slice": 4,
+		"user.slice": 1,
+	}
+	for path, want := range cases {
+		if got := Level(path); got != want {
+			t.Errorf("Level(%q) = %d, want %d", path, got, want)
+		}
+	}
+}
+
+func TestCgroupIDIsDirectoryInode(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a.slice", "g.slice"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(root, "a.slice", "g.slice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := CgroupID(root, "a.slice/g.slice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fi.Sys().(*syscall.Stat_t).Ino; got != want {
+		t.Errorf("CgroupID = %d, want inode %d", got, want)
+	}
+}
+
+func TestCgroupIDMissingSlice(t *testing.T) {
+	_, err := CgroupID(t.TempDir(), "none.slice")
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err = %v, want ErrNotExist", err)
+	}
+}
+
+func TestMarkExprsEncodesIDAndMark(t *testing.T) {
+	e := MarkExprs(4, 0x2ab9, 0x64)
+	s, ok := e[0].(*expr.Socket)
+	if !ok || s.Key != expr.SocketKeyCgroupv2 || s.Level != 4 {
+		t.Fatalf("expr[0] = %#v, want socket cgroupv2 level 4", e[0])
+	}
+	cmp := e[1].(*expr.Cmp)
+	if got := binaryutil.NativeEndian.Uint64(cmp.Data); cmp.Op != expr.CmpOpEq || got != 0x2ab9 {
+		t.Errorf("cmp = %v %#x, want eq 0x2ab9", cmp.Op, got)
+	}
+	imm := e[3].(*expr.Immediate)
+	meta := e[4].(*expr.Meta)
+	if got := binaryutil.NativeEndian.Uint32(imm.Data); got != 0x64 || meta.Key != expr.MetaKeyMARK || !meta.SourceRegister {
+		t.Errorf("mark = %#x, meta = %#v, want meta mark set 0x64", got, meta)
+	}
+}
+
+func rule(name string, id uint64) *nftables.Rule {
+	return &nftables.Rule{Exprs: MarkExprs(4, id, 0x64), UserData: userdata.AppendString(nil, userdata.TypeComment, name)}
+}
+
+func TestLoadedIDsReadsGroupFromComment(t *testing.T) {
+	got := LoadedIDs([]*nftables.Rule{rule("vpn", 11), rule("work", 22), {Exprs: MarkExprs(4, 33, 1)}})
+	if len(got) != 2 || got["vpn"] != 11 || got["work"] != 22 {
+		t.Errorf("LoadedIDs = %v, want vpn=11 work=22", got)
+	}
+}
+
+func TestCompareFindsStaleRules(t *testing.T) {
+	groups := []Group{{Name: "same", Path: "s"}, {Name: "recreated", Path: "r"}, {Name: "gone", Path: "g"}, {Name: "unloaded", Path: "u"}}
+	current := map[string]uint64{"s": 1, "r": 3, "u": 4}
+	got, err := compare(map[string]uint64{"same": 1, "recreated": 2, "gone": 5}, groups, func(p string) (uint64, error) {
+		if id, ok := current[p]; ok {
+			return id, nil
+		}
+		return 0, fs.ErrNotExist
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"same": false, "recreated": true, "gone": true, "unloaded": true}
+	for _, s := range got {
+		if s.Stale() != want[s.Group] {
+			t.Errorf("%s: Stale() = %v, want %v (%+v)", s.Group, s.Stale(), want[s.Group], s)
+		}
+	}
+}
