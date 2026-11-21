@@ -31,7 +31,7 @@ relates_to: BR-003, ADR-0001, ADR-0002, ADR-0003, ADR-0004, NFR-001, NFR-002, NF
 | 18 | D-Bus-активация (`DBusActivatable=true`) | `probes/dbus-activation-check.sh` (без root), исходник KIO | `dbus-daemon` держит активированные им программы в `dbus.service` (`ibus-portal`, `goa-daemon`, `snap userd`); KDE 5.115 запускает Characters по `Exec=` в `app-org.gnome.Characters-<uuid>.scope`; KIO KDE 6 и GNOME активируют через шину | В первой версии не поддерживается, интерфейс предупреждает (ADR-0001, п. 15) |
 
 | 19 | Electron уходит из группы при запуске из терминала | `probes/electron-scope-check.sh` (без root, Electron 45, тестовое приложение с `desktopName` `patest-desk.desktop`) | `app-patest\x2ddesk-<pid>.scope` - имя из `desktopName` в `package.json`; `CHROME_DESKTOP` не влияет; уход через 129-137 мс | Как Chrome (риск 17): префикс `app-<id>-` по ярлыку приложения (ADR-0001, пп. 3, 12) |
-| 20 | Менеджер пользователя пересоздаёт slice группы | `probes/user-manager-hook-check.sh` (root, временный пользователь `pa-probe`, slice с `RefuseManualStop=yes` и `WantedBy=default.target`) | Slice стартует с менеджером; `systemctl --user stop` отклонён (`Operation refused`); после перезапуска менеджера inode новый (3601609 -> 3602399) | Правило перезагружается при каждом старте менеджера (ADR-0001, п. 11 б) |
+| 20 | Менеджер пользователя пересоздаёт slice группы | `probes/user-manager-hook-check.sh` (root, временный пользователь `pa-probe`, slice с `RefuseManualStop=yes` и `WantedBy=default.target`) | Slice стартует с менеджером; `systemctl --user stop` отклонён (`Operation refused`); после перезапуска менеджера inode новый (3612939 -> 3613729). Хук `ExecStartPost=-+` (root) при старте и перезапуске: slice к его началу уже есть, `systemctl --user` из хука работает, правило загружено, сверка `устарело false` (код 0) | Правило перезагружает хук при каждом старте менеджера (ADR-0001, п. 11 б) |
 
 ## Решено оператором
 
@@ -45,5 +45,3 @@ relates_to: BR-003, ADR-0001, ADR-0002, ADR-0003, ADR-0004, NFR-001, NFR-002, NF
 ## Открыто
 
 - Живая проверка схем KDE 6 и GNOME (риск 16) и flatpak - на машинах с этими средами.
-- Хук `ExecStartPost` в drop-in `user@.service` (ADR-0001, п. 11 б): есть ли slice группы к его началу и загружает ли
-  он правило - первый прогон пробы не дошёл до хука (`/run` смонтирован `noexec`), проба исправлена.
