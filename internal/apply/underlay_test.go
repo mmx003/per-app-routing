@@ -42,7 +42,8 @@ func TestRestoreFollowsNewListenPortAndExitDown(t *testing.T) {
 	}
 }
 
-func TestUnderlayKeptWhenNetworkManagerDoesNotAnswer(t *testing.T) {
+// Без ответа NetworkManager порт мог освободиться: оставленное исключение выпустило бы UDP процесса группы с этого порта мимо таблицы группы.
+func TestUnderlayDroppedWhenNetworkManagerDoesNotAnswer(t *testing.T) {
 	e := newEnv(t, oneGroup)
 	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
 	if code := e.run(); code != 0 {
@@ -50,8 +51,8 @@ func TestUnderlayKeptWhenNetworkManagerDoesNotAnswer(t *testing.T) {
 	}
 	e.f.exitsErr = errors.New("шина недоступна")
 	e.run()
-	if !slices.Equal(e.f.underlay, []uint16{51820}) {
-		t.Fatalf("NetworkManager молчит: исключения %v, want прежние [51820]", e.f.underlay)
+	if len(e.f.underlay) != 0 {
+		t.Fatalf("NetworkManager молчит: исключения %v, want сняты", e.f.underlay)
 	}
 }
 

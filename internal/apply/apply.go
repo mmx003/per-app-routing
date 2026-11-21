@@ -56,8 +56,6 @@ type run struct {
 	foreign  *state.Occupied
 	managers map[uint32]managerSlot
 	underlay []uint16
-	// exitsUnknown: NetworkManager не ответил - исключения underlay остаются загруженными, а не снимаются.
-	exitsUnknown bool
 }
 
 // Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
@@ -359,7 +357,6 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		if exits, err = r.d.Exits.Resolve(r.ctx, names); err != nil {
 			r.warnf("NetworkManager: %v: выходы групп считаются неактивными", err)
 			exits = map[string]nm.Exit{}
-			r.exitsUnknown = true
 		}
 	}
 	for _, e := range exits {
@@ -520,14 +517,14 @@ func (r *run) open(groups []*group) {
 			r.fail(g, "менеджер пользователя %s: %v", g.cfg.User, err)
 			continue
 		}
-		loaded, ports, err := r.d.NFT.Marks()
+		loaded, _, err := r.d.NFT.Marks()
 		if err != nil {
 			r.fail(g, "правила меток: чтение: %v", err)
 			continue
 		}
 		want, _ := r.wantMarks(groups, loaded, true)
 		guard := nftmark.Guard{Name: g.cfg.Name, Parent: path.Dir(g.path), Mark: g.num.Mark}
-		if err := r.d.NFT.SetMarks(want, []nftmark.Guard{guard}, r.wantUnderlay(ports)); err != nil {
+		if err := r.d.NFT.SetMarks(want, []nftmark.Guard{guard}, r.underlay); err != nil {
 			r.fail(g, "страж метки: %v", err)
 			continue
 		}
@@ -700,13 +697,6 @@ func (r *run) wantMarks(groups []*group, loaded map[string]nftmark.LoadedRule, q
 	return want, ids
 }
 
-func (r *run) wantUnderlay(loaded []uint16) []uint16 {
-	if r.exitsUnknown {
-		return loaded
-	}
-	return r.underlay
-}
-
 func (r *run) marks(groups []*group) bool {
 	loaded, ports, err := r.d.NFT.Marks()
 	if err != nil {
@@ -714,7 +704,7 @@ func (r *run) marks(groups []*group) bool {
 		return false
 	}
 	want, ids := r.wantMarks(groups, loaded, false)
-	underlay := r.wantUnderlay(ports)
+	underlay := r.underlay
 	if sameMarks(loaded, want, ids) && (len(want) == 0 || slices.Equal(ports, underlay)) {
 		return true
 	}
