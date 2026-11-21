@@ -1,0 +1,10 @@
+strategy: docs/00-strategy/
+product: docs/01-product/
+domain: docs/01-product/
+root: docs/01-product/
+usecases: docs/02-use-cases/
+specs: docs/03-architecture/design/
+adr: docs/03-architecture/adr/
+verification: docs/04-verification/
+plans: docs/05-plans/
+counter: docs/.req_counter/
