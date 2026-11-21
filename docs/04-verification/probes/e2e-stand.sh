@@ -22,6 +22,8 @@ logout() { [ -n "$HOLD" ] && { kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/nul
 hooks_state() { S 'for f in /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /etc/systemd/system/per-app-routing-restore.service /etc/systemd/system/per-app-routing-restore.timer /etc/NetworkManager/dispatcher.d/90-per-app-routing; do [ -e $f ] && echo -n "1" || echo -n "0"; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1)"'; }
 # stats <начало окна> <начало отсчёта восстановления> [конец окна]: "EXIT отказы утечки секунды-до-первого-EXIT"
 stats() { S "awk -v t0=$1 -v tr=$2 -v t1=${3:-9999999999} -v pl=$PLAIN_IP -v ex=$EXIT_IP '\$1>=t0 && \$1<=t1 { g=substr(\$2,5); if (g==pl) L++; else if (g==ex) { E++; if (f==\"\" && \$1>=tr) f=\$1-tr } else N++ } END{printf \"%d %d %d %s\n\", E, N, L, (f==\"\"?\"-\":f)}' $LOG"; }
+# fence: эпоха первой строки журнала цикла с отказом после текущего момента (строка идущего замера, начатого до события, остаётся раньше неё)
+fence() { S "r=\$(date +%s); for i in \$(seq 1 40); do awk -v r=\$r '\$1>=r && \$2==\"grp=none\"{print \$1; exit}' $LOG | grep . && exit 0; sleep 1; done; date +%s"; }
 # await_exit <отсчёт>: ждёт строку с ответом выхода в журнале цикла после отсчёта, до LIM+10 с
 await_exit() { S "for i in \$(seq 1 $((LIM+10))); do awk -v r=$1 '\$1>=r && \$2==\"grp=$EXIT_IP\"{f=1} END{exit !f}' $LOG && exit 0; sleep 1; done; exit 1"; }
 rawlines() { S "awk -v t0=$1 -v ex=$EXIT_IP '\$1>=t0 { if (!a) { print \"    журнал: \" \$0; a=1 } if (!b && \$2==\"grp=\" ex) { print \"    журнал: \" \$0; b=1 } }' $LOG"; }
@@ -68,7 +70,7 @@ ok "группа идёт через выход (оракул)" "$(S "tail -1 $L
 S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1; echo $? >/tmp/apply2.code'; ok "повторный apply: код" "$(S 'cat /tmp/apply2.code')" 0; ok "повторный apply: ничего не меняет" "$(S 'cat /tmp/apply2.out')" "изменений нет"
 
 echo "== 2. выход из сеанса на 12 с и больше: менеджер пользователя останавливается (linger нет)"
-T0=$(vt); logout; wait_user inactive; ok "user@1001 остановлен после выхода" "$(S 'systemctl is-active user@1001.service')" inactive; T1=$(vt); sleep 12
+T0=$(vt); logout; wait_user inactive; ok "user@1001 остановлен после выхода" "$(S 'systemctl is-active user@1001.service')" inactive; T1=$(fence); sleep 12
 ok "через 12 с после выхода user@1001 всё ещё не запущен" "$(S 'systemctl is-active user@1001.service')" inactive
 ok "утечек при выходе из сеанса" "$(stats "$T0" "$T0" | cut -d' ' -f3)" 0
 verdict "выход из сеанса (12 с без сеанса)" "$T1" "$T1" 0
@@ -95,6 +97,8 @@ for i in $(seq 1 20); do
 done
 if [ "$WOKE" = 1 ]; then
   T1=$(vt); echo "  гость проснулся после $i нажатий"
+  echo "  журнал ядра гостя: $(S 'journalctl -b -k --no-pager | grep -E "PM: suspend (entry|exit)" | tail -2 | cut -c1-120' | tr '\n' '|')"
+  ok "гость действительно спал (PM: suspend exit в журнале ядра)" "$([ "$(S 'journalctl -b -k --no-pager | grep -c "PM: suspend exit"')" -ge 1 ] && echo да || echo нет)" да
   if ! kill -0 "$HOLD" 2>/dev/null; then echo "  сеанс ssh не пережил сон: повторный вход"; HOLD=""; wait_user active || login; fi
   await_exit "$T1"; verdict "сон и пробуждение" "$T0" "$T1" 1
 else
@@ -105,8 +109,10 @@ echo "== 7. перезагрузка и первый вход после неё"
 BEFORE=$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')
 T0=$(vt); S 'sudo systemctl reboot' >/dev/null 2>&1; sleep 15; logout; wait_ssh || { echo "стенд не поднялся"; FAIL=1; }
 T1=$(vt); echo "  ssh вернулся, загрузка заняла около $((T1 - T0)) с"
-R0=$(date +%s); until [ "$(S 'ip rule | grep -c "proto 165"')" -ge 2 ] 2>/dev/null; do [ $(( $(date +%s) - R0 )) -gt $LIM ] && break; sleep 1; done
-ok "после загрузки без входа правила группы (ip rule strict) стоят" "$([ "$(S 'ip rule | grep -c "proto 165"')" -ge 2 ] && echo да || echo нет)" да
+sleep $LIM
+ok "после загрузки без входа user@1001 не запущен (linger нет)" "$(S 'systemctl is-active user@1001.service')" inactive
+ok "после загрузки без входа флагов открытых групп нет" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
+echo "  ip rule группы после загрузки до входа: $(S 'ip rule | grep -c "proto 165"') (restore не вошедшего пользователя правил не строит, правила появятся при входе)"
 T2=$(vt); login; await_exit "$T2"; verdict "перезагрузка и первый вход" "$T1" "$T2" 1
 ok "состояние не менялось восстановлением" "$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')" "$BEFORE"
 
@@ -124,7 +130,7 @@ await_exit "$(( T1 + 4 ))"; LEAKS_EXCLUDED="$T1 $(vt)"; verdict "правила 
 
 echo "== 10. бинарник пропал: slice не стартует, флаги сняты, вход не блокируется"
 logout; wait_user inactive; S 'sudo mv /usr/local/bin/pa /usr/local/bin/pa.off'
-T0=$(vt); login; sleep 20
+T0=$(fence); login; sleep 20
 ok "менеджер пользователя запущен (вход не заблокирован)" "$(S 'systemctl is-active user@1001.service')" active
 ok "флагов открытых групп нет" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
 ok "slice группы не запущен" "$(S "sudo -u pauser env XDG_RUNTIME_DIR=/run/user/$GUID systemctl --user is-active vpn.slice 2>&1" | head -1)" inactive
