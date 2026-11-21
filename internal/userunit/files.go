@@ -140,7 +140,7 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 		return false, err
 	}
 	defer func() { _ = unix.Close(dirfd) }()
-	name, data := UnitName(group), SliceUnit(group)
+	name, data := UnitName(group), SliceUnit(group, uid)
 	cur, err := readUnit(dirfd, name)
 	if err != nil {
 		return false, err

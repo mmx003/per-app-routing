@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -115,5 +116,70 @@ func TestLoadedRulesReadIDAndMark(t *testing.T) {
 	got := loadedRules([]*nftables.Rule{r, rule("other", 5), {Exprs: MarkExprs(4, 33, 1)}})
 	if len(got) != 2 || got["vpn"] != (LoadedRule{ID: 0x2ab9, Mark: 0x1001}) || got["other"] != (LoadedRule{ID: 5, Mark: 0x64}) {
 		t.Errorf("loadedRules = %v, want vpn={0x2ab9 0x1001} other={5 0x64} без правила без комментария", got)
+	}
+}
+
+func TestGuardExprsMatchOnlyNewCgroupsUnderParent(t *testing.T) {
+	e := GuardExprs(3, 0x77, []uint64{10, 11}, 0x64)
+	var levels []uint32
+	var ops []expr.CmpOp
+	for _, x := range e {
+		switch v := x.(type) {
+		case *expr.Socket:
+			levels = append(levels, v.Level)
+		case *expr.Cmp:
+			ops = append(ops, v.Op)
+		}
+	}
+	if len(levels) != 2 || levels[0] != 3 || levels[1] != 4 {
+		t.Fatalf("уровни socket: %v, want [3 4]", levels)
+	}
+	if len(ops) != 3 || ops[0] != expr.CmpOpEq || ops[1] != expr.CmpOpNeq || ops[2] != expr.CmpOpNeq {
+		t.Fatalf("сравнения: %v, want eq, neq, neq", ops)
+	}
+	if imm := e[len(e)-2].(*expr.Immediate); binaryutil.NativeEndian.Uint32(imm.Data) != 0x64 {
+		t.Fatalf("метка стража: %v", imm.Data)
+	}
+}
+
+func TestGuardExprsWithoutChildrenHasNoLevelBelow(t *testing.T) {
+	for _, x := range GuardExprs(3, 1, nil, 5) {
+		if s, ok := x.(*expr.Socket); ok && s.Level != 3 {
+			t.Fatalf("socket level %d без дочерних, want только 3", s.Level)
+		}
+	}
+}
+
+func TestChildrenListsOnlyDirectoriesAsInodes(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"p/a.slice", "p/b.service/deep"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "p/cgroup.procs"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Children(root, "p")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("Children = %v, %v, want 2 каталога (файл и вложенный не считаются)", got, err)
+	}
+	a, _ := CgroupID(root, "p/a.slice")
+	b, _ := CgroupID(root, "p/b.service")
+	slices.Sort(got)
+	if want := []uint64{a, b}; !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+		t.Fatalf("Children = %v, want %d и %d", got, a, b)
+	}
+	if _, err := Children(root, "нет"); err == nil {
+		t.Fatal("несуществующий каталог принят")
+	}
+}
+
+func TestIsGuardDistinguishesGuardComment(t *testing.T) {
+	if !IsGuard(GuardPrefix+"vpn") || IsGuard("vpn") {
+		t.Fatal("IsGuard путает страж и группу")
+	}
+	if got := LoadedIDs([]*nftables.Rule{{Exprs: GuardExprs(3, 99, []uint64{1}, 7), UserData: userdata.AppendString(nil, userdata.TypeComment, GuardPrefix+"vpn")}}); got[GuardPrefix+"vpn"] != 99 {
+		t.Fatalf("страж читается как %v, want guard:vpn=99 (id родителя)", got)
 	}
 }

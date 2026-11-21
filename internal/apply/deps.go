@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 
 	"per-app-routing/internal/config"
+	"per-app-routing/internal/hooks"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
 	"per-app-routing/internal/nm"
 	"per-app-routing/internal/route"
+	"per-app-routing/internal/state"
 	"per-app-routing/internal/userunit"
 )
 
@@ -53,7 +56,7 @@ type Net interface {
 type NFT interface {
 	CgroupID(path string) (uint64, error)
 	Marks() (map[string]nftmark.LoadedRule, error)
-	SetMarks(groups []nftmark.Group) error
+	SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error
 	Masq() ([]nftmasq.Entry, error)
 	SyncMasq(want []nftmasq.Entry) (bool, error)
 }
@@ -65,7 +68,21 @@ type Manager interface {
 	Enable(ctx context.Context, unit string) error
 	Disable(ctx context.Context, unit string) error
 	Start(ctx context.Context, unit string) error
+	Stop(ctx context.Context, unit string) error
+	Enqueue(ctx context.Context, unit string) error
 	Close()
+}
+
+// SystemManager открывает менеджер systemd системы.
+type SystemManager interface {
+	Dial(ctx context.Context) (Manager, error)
+}
+
+// Flags - флаги «группа открыта», без которых slice группы не стартует.
+type Flags interface {
+	Open(uid uint32, group string) error
+	Drop(uid uint32, group string) error
+	Close(uid uint32) error
 }
 
 // UserManagers открывает менеджеры пользователей; пользователь не вошёл - userunit.ErrNotRunning.
@@ -92,20 +109,32 @@ type Deps struct {
 	Managers  UserManagers
 	Units     UnitFiles
 	SlicePath func(g config.Group) string
+	Flags     Flags
+	System    SystemManager
+	Exe       func() (string, error)                                // реальный путь бинарника для хуков
+	TrustPath func(path string) error                               // проверка бинарника для хуков
+	LockWait  func(ctx context.Context, dir string) (func(), error) // блокировка с ожиданием для хуков и таймера
+	Journal   bool                                                  // вывод идёт в журнал systemd: строки получают приоритет <4> и <5>
 	Stdout    io.Writer
 	Stderr    io.Writer
 }
 
 // Paths - файлы, с которыми работает Run.
 type Paths struct {
-	Config       string
-	StateDir     string
-	RtTablesRoot string // корень, под которым лежат /etc/iproute2 и /usr/share/iproute2
+	Config        string
+	StateDir      string
+	RtTablesRoot  string // корень, под которым лежат /etc/iproute2 и /usr/share/iproute2
+	SystemDir     string // каталог юнитов и drop-in системного менеджера
+	DispatcherDir string // каталог скриптов dispatcher NetworkManager
+	RunDir        string // каталог признака события сети
 }
 
 // DefaultPaths - пути установленной утилиты.
 func DefaultPaths() Paths {
-	return Paths{Config: "/etc/per-app-routing/config.yaml", StateDir: "/var/lib/per-app-routing", RtTablesRoot: "/"}
+	return Paths{
+		Config: "/etc/per-app-routing/config.yaml", StateDir: "/var/lib/per-app-routing", RtTablesRoot: "/",
+		SystemDir: "/etc/systemd/system", DispatcherDir: "/etc/NetworkManager/dispatcher.d", RunDir: "/run/per-app-routing",
+	}
 }
 
 // SlicePath - путь slice группы в иерархии cgroup v2 пользовательского менеджера.
@@ -126,9 +155,28 @@ func Live(exits Exits) Deps {
 		Managers:  liveManagers{runDir: "/run/user"},
 		Units:     liveUnits{},
 		SlicePath: SlicePath,
+		Flags:     userunit.LiveFlags(),
+		System:    liveSystem{},
+		Exe:       hooks.Exe,
+		TrustPath: hooks.Trust,
+		LockWait:  func(ctx context.Context, dir string) (func(), error) { return state.LockWait(ctx, dir, LockWaitLimit) },
+		Journal:   os.Getenv("JOURNAL_STREAM") != "",
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
 	}
+}
+
+// LockWaitLimit - сколько запуск из хука или таймера ждёт блокировку: вместе с остальным укладывается в 60 с, меньше TimeoutStartSec user@.
+const LockWaitLimit = 30 * time.Second
+
+type liveSystem struct{}
+
+func (liveSystem) Dial(ctx context.Context) (Manager, error) {
+	c, err := userunit.DialSystem(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 type liveNFT struct{}
@@ -145,15 +193,15 @@ func (liveNFT) Marks() (map[string]nftmark.LoadedRule, error) {
 	return nftmark.Loaded(c, MarkTable)
 }
 
-func (liveNFT) SetMarks(groups []nftmark.Group) error {
+func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
 	c, err := nftables.New()
 	if err != nil {
 		return err
 	}
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(guards) == 0 {
 		return nftmark.Remove(c, MarkTable)
 	}
-	return nftmark.Apply(c, MarkTable, nftmark.CgroupRoot, groups)
+	return nftmark.Apply(c, MarkTable, nftmark.CgroupRoot, groups, guards...)
 }
 
 func (liveNFT) Masq() ([]nftmasq.Entry, error) {

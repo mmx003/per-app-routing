@@ -75,9 +75,85 @@ func MarkExprs(level uint32, id uint64, mark uint32) []expr.Any {
 	}
 }
 
-// Apply атомарно заменяет содержимое таблицы inet <table> правилами меток групп.
-func Apply(c *nftables.Conn, table, root string, groups []Group) error {
-	rules := make([]*nftables.Rule, 0, len(groups))
+// GuardPrefix - начало комментария правила-стража: имя группы в таблице меток читается как "guard:<группа>".
+const GuardPrefix = "guard:"
+
+// maxGuardChildren - предел дочерних cgroup в правиле-страже: ядро ограничивает число выражений в правиле.
+const maxGuardChildren = 100
+
+// Guard - страж группы на время открытия: пока slice группы не создан, любой новый cgroup под Parent (user@<uid>.service) метится меткой группы.
+type Guard struct {
+	Name   string // имя группы
+	Parent string // путь user@<uid>.service относительно корня cgroup v2
+	Mark   uint32
+}
+
+// IsGuard сообщает, что имя в Loaded - правило-страж, а не правило группы.
+func IsGuard(name string) bool { return strings.HasPrefix(name, GuardPrefix) }
+
+// Children - id (inode) дочерних cgroup каталога parent относительно root.
+func Children(root, parent string) ([]uint64, error) {
+	ents, err := os.ReadDir(filepath.Join(root, parent))
+	if err != nil {
+		return nil, fmt.Errorf("cgroup %s: %w", parent, err)
+	}
+	var ids []uint64
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		id, err := CgroupID(root, filepath.Join(parent, e.Name()))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// GuardExprs - правило-страж: socket cgroupv2 level L == parentID, level L+1 != каждый из children, counter, meta mark set mark.
+func GuardExprs(level uint32, parentID uint64, children []uint64, mark uint32) []expr.Any {
+	out := []expr.Any{
+		&expr.Socket{Key: expr.SocketKeyCgroupv2, Level: level, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint64(parentID)},
+	}
+	if len(children) > 0 {
+		out = append(out, &expr.Socket{Key: expr.SocketKeyCgroupv2, Level: level + 1, Register: 1})
+		for _, id := range children {
+			out = append(out, &expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint64(id)})
+		}
+	}
+	return append(out,
+		&expr.Counter{},
+		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint32(mark)},
+		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 1},
+	)
+}
+
+func guardRule(root string, g Guard) (*nftables.Rule, error) {
+	id, err := CgroupID(root, g.Parent)
+	if err != nil {
+		return nil, err
+	}
+	children, err := Children(root, g.Parent)
+	if err != nil {
+		return nil, err
+	}
+	if len(children) > maxGuardChildren {
+		return nil, fmt.Errorf("cgroup %s: дочерних %d, предел стража %d", g.Parent, len(children), maxGuardChildren)
+	}
+	return &nftables.Rule{
+		Exprs:    GuardExprs(Level(g.Parent), id, children, g.Mark),
+		UserData: userdata.AppendString(nil, userdata.TypeComment, GuardPrefix+g.Name),
+	}, nil
+}
+
+// Apply атомарно заменяет содержимое таблицы inet <table> правилами меток групп и правилами-стражами.
+func Apply(c *nftables.Conn, table, root string, groups []Group, guards ...Guard) error {
+	rules := make([]*nftables.Rule, 0, len(groups)+len(guards))
 	for _, g := range groups {
 		id, err := CgroupID(root, g.Path)
 		if err != nil {
@@ -87,6 +163,13 @@ func Apply(c *nftables.Conn, table, root string, groups []Group) error {
 			Exprs:    MarkExprs(Level(g.Path), id, g.Mark),
 			UserData: userdata.AppendString(nil, userdata.TypeComment, g.Name),
 		})
+	}
+	for _, g := range guards {
+		r, err := guardRule(root, g)
+		if err != nil {
+			return err
+		}
+		rules = append(rules, r)
 	}
 	t := c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: table})
 	c.FlushTable(t)

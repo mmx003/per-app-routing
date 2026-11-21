@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -20,6 +21,7 @@ import (
 	"per-app-routing/internal/nftmasq"
 	"per-app-routing/internal/nm"
 	"per-app-routing/internal/route"
+	"per-app-routing/internal/state"
 	"per-app-routing/internal/userunit"
 )
 
@@ -36,6 +38,7 @@ type fake struct {
 	links    map[string]int
 	exits    map[string]nm.Exit
 	exitsErr error
+	resolves int // сколько раз спрошены выходы: по нему считаются проходы восстановления
 	running  map[uint32]bool
 	status   map[string]userunit.Status
 	units    map[string]bool
@@ -45,6 +48,7 @@ type fake struct {
 	marks    map[string]nftmark.LoadedRule
 	masq     []nftmasq.Entry
 	users    map[string]config.User
+	flags    map[string]bool // открытые флаги групп: uid/группа
 
 	ruleAddErr error
 	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
@@ -68,6 +72,7 @@ func newFake() *fake {
 		ids:     map[string]uint64{},
 		nextID:  100,
 		marks:   map[string]nftmark.LoadedRule{},
+		flags:   map[string]bool{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
 			"bob":   {UID: 1001, GID: 1001, Home: "/home/bob"},
@@ -122,6 +127,7 @@ func (f *fake) count(prefix string) int {
 }
 
 func (f *fake) Resolve(_ context.Context, names []string) (map[string]nm.Exit, error) {
+	f.resolves++
 	if f.exitsErr != nil {
 		return nil, f.exitsErr
 	}
@@ -245,12 +251,12 @@ func (f *fake) Marks() (map[string]nftmark.LoadedRule, error) {
 	return out, nil
 }
 
-func (f *fake) SetMarks(groups []nftmark.Group) error {
+func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
 	if err := f.fail["SetMarks"]; err != nil {
 		return err
 	}
 	marks := map[string]nftmark.LoadedRule{}
-	var names []string
+	var names, gnames []string
 	for _, g := range groups {
 		id, err := f.CgroupID(g.Path)
 		if err != nil {
@@ -259,7 +265,15 @@ func (f *fake) SetMarks(groups []nftmark.Group) error {
 		marks[g.Name] = nftmark.LoadedRule{ID: id, Mark: g.Mark}
 		names = append(names, g.Name)
 	}
+	for _, g := range guards {
+		marks[nftmark.GuardPrefix+g.Name] = nftmark.LoadedRule{Mark: g.Mark}
+		gnames = append(gnames, g.Name)
+	}
 	f.marks = marks
+	if len(gnames) > 0 {
+		f.logf("SetMarks %s guard=%s", strings.Join(names, ","), strings.Join(gnames, ","))
+		return nil
+	}
 	f.logf("SetMarks %s", strings.Join(names, ","))
 	return nil
 }
@@ -285,8 +299,66 @@ func (f *fake) SyncMasq(want []nftmasq.Entry) (bool, error) {
 }
 
 type fakeMgr struct {
-	f   *fake
-	uid uint32
+	f      *fake
+	uid    uint32
+	system bool
+}
+
+// key - ключ состояния юнита: у менеджера системы свой набор юнитов.
+func (m *fakeMgr) key(unit string) string {
+	if m.system {
+		return "sys/" + unit
+	}
+	return uk(m.uid, unit)
+}
+
+// pfx - префикс записи журнала: операции менеджера системы отделены от операций менеджера пользователя.
+func (m *fakeMgr) pfx() string {
+	if m.system {
+		return "Sys"
+	}
+	return ""
+}
+
+// fakeSystem - менеджер systemd системы.
+type fakeSystem struct{ f *fake }
+
+func (s fakeSystem) Dial(context.Context) (Manager, error) {
+	if err := s.f.fail["DialSystem"]; err != nil {
+		return nil, err
+	}
+	return &fakeMgr{f: s.f, system: true}, nil
+}
+
+// fakeFlags - флаги открытых групп: Start без флага не проходит, как AssertPathExists в юните.
+type fakeFlags struct{ f *fake }
+
+func (l fakeFlags) Open(uid uint32, group string) error {
+	if err := l.f.fail["FlagOpen"]; err != nil {
+		return err
+	}
+	l.f.logf("FlagOpen %s uid=%d", group, uid)
+	l.f.flags[uk(uid, group)] = true
+	return nil
+}
+
+func (l fakeFlags) Drop(uid uint32, group string) error {
+	l.f.logf("FlagDrop %s uid=%d", group, uid)
+	delete(l.f.flags, uk(uid, group))
+	return nil
+}
+
+func (l fakeFlags) Close(uid uint32) error {
+	if err := l.f.fail["FlagClose"]; err != nil {
+		return err
+	}
+	l.f.logf("FlagClose uid=%d", uid)
+	for k := range l.f.flags {
+		if strings.HasPrefix(k, fmt.Sprintf("%d/", uid)) {
+			delete(l.f.flags, k)
+		}
+	}
+	return nil
 }
 
 func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
@@ -305,22 +377,45 @@ func (m *fakeMgr) Reload(context.Context) error {
 	if err := m.f.fail["Reload"]; err != nil {
 		return err
 	}
+	if m.system {
+		m.f.logf("ReloadSystem")
+		return nil
+	}
 	m.f.logf("Reload %d", m.uid)
 	return nil
 }
 
 func (m *fakeMgr) Status(_ context.Context, unit string) (userunit.Status, error) {
-	return m.f.status[uk(m.uid, unit)], nil
+	return m.f.status[m.key(unit)], nil
+}
+
+func (m *fakeMgr) Stop(_ context.Context, unit string) error {
+	if err := m.f.fail["Stop"]; err != nil {
+		return err
+	}
+	m.f.logf("%sStop %s", m.pfx(), unit)
+	s := m.f.status[m.key(unit)]
+	s.Active = false
+	m.f.status[m.key(unit)] = s
+	return nil
+}
+
+func (m *fakeMgr) Enqueue(_ context.Context, unit string) error {
+	if err := m.f.fail["Enqueue"]; err != nil {
+		return err
+	}
+	m.f.logf("%sEnqueue %s", m.pfx(), unit)
+	return nil
 }
 
 func (m *fakeMgr) Enable(_ context.Context, unit string) error {
 	if err := m.f.fail["Enable"]; err != nil {
 		return err
 	}
-	m.f.logf("Enable %s", unit)
-	s := m.f.status[uk(m.uid, unit)]
+	m.f.logf("%sEnable %s", m.pfx(), unit)
+	s := m.f.status[m.key(unit)]
 	s.Enabled = true
-	m.f.status[uk(m.uid, unit)] = s
+	m.f.status[m.key(unit)] = s
 	return nil
 }
 
@@ -329,13 +424,13 @@ func (m *fakeMgr) Disable(_ context.Context, unit string) error {
 	if err := m.f.fail["Disable"]; err != nil {
 		return err
 	}
-	if !m.f.units[uk(m.uid, strings.TrimSuffix(unit, ".slice"))] {
+	if !m.system && !m.f.units[uk(m.uid, strings.TrimSuffix(unit, ".slice"))] {
 		return fmt.Errorf("Unit file %s does not exist.", unit)
 	}
-	m.f.logf("Disable %s", unit)
-	s := m.f.status[uk(m.uid, unit)]
+	m.f.logf("%sDisable %s", m.pfx(), unit)
+	s := m.f.status[m.key(unit)]
 	s.Enabled = false
-	m.f.status[uk(m.uid, unit)] = s
+	m.f.status[m.key(unit)] = s
 	return nil
 }
 
@@ -343,10 +438,17 @@ func (m *fakeMgr) Start(_ context.Context, unit string) error {
 	if err := m.f.fail["Start"]; err != nil {
 		return err
 	}
-	m.f.logf("Start %s", unit)
-	s := m.f.status[uk(m.uid, unit)]
+	name := strings.TrimSuffix(unit, ".slice")
+	if !m.system && !m.f.flags[uk(m.uid, name)] {
+		return fmt.Errorf("unit %s: assertion failed: флаг группы не открыт", unit)
+	}
+	m.f.logf("%sStart %s", m.pfx(), unit)
+	s := m.f.status[m.key(unit)]
 	s.Active = true
-	m.f.status[uk(m.uid, unit)] = s
+	m.f.status[m.key(unit)] = s
+	if m.system {
+		return nil
+	}
 	path := SlicePath(config.Group{UID: m.uid, Name: strings.TrimSuffix(unit, ".slice")})
 	if _, ok := m.f.ids[path]; !ok {
 		m.f.nextID++
@@ -402,13 +504,24 @@ type env struct {
 	stderr bytes.Buffer
 	euid   int
 	tweak  func(*Deps)
+
+	exe      string
+	exeErr   error
+	trustErr error
 }
 
 func newEnv(t *testing.T, cfg string) *env {
 	t.Helper()
 	dir := t.TempDir()
 	e := &env{t: t, f: newFake(), euid: 0}
-	e.paths = Paths{Config: filepath.Join(dir, "config.yaml"), StateDir: filepath.Join(dir, "state"), RtTablesRoot: filepath.Join(dir, "root")}
+	e.exe = "/usr/local/bin/pa"
+	e.paths = Paths{
+		Config: filepath.Join(dir, "config.yaml"), StateDir: filepath.Join(dir, "state"), RtTablesRoot: filepath.Join(dir, "root"),
+		SystemDir: filepath.Join(dir, "system"), DispatcherDir: filepath.Join(dir, "dispatcher.d"), RunDir: filepath.Join(dir, "run"),
+	}
+	if err := os.MkdirAll(e.paths.DispatcherDir, 0o755); err != nil { // #nosec G301 -- временный каталог теста
+		t.Fatal(err)
+	}
 	e.f.stateDir = e.paths.StateDir
 	e.setConfig(cfg)
 	return e
@@ -444,6 +557,11 @@ func (e *env) deps() Deps {
 		Managers:  e.f,
 		Units:     e.f,
 		SlicePath: SlicePath,
+		Flags:     fakeFlags{e.f},
+		System:    fakeSystem{e.f},
+		Exe:       func() (string, error) { return e.exe, e.exeErr },
+		TrustPath: func(string) error { return e.trustErr },
+		LockWait:  func(ctx context.Context, dir string) (func(), error) { return state.LockWait(ctx, dir, time.Second) },
 		Stdout:    &e.stdout,
 		Stderr:    &e.stderr,
 	}
@@ -475,7 +593,16 @@ func (e *env) run() int {
 	e.stdout.Reset()
 	e.stderr.Reset()
 	e.f.log = nil
-	return Run(context.Background(), e.deps(), e.paths)
+	return Run(context.Background(), e.deps(), e.paths, Mode{})
+}
+
+// restore запускает режим восстановления с чистыми буферами вывода и журналом.
+func (e *env) restore(uid *uint32) int {
+	e.t.Helper()
+	e.stdout.Reset()
+	e.stderr.Reset()
+	e.f.log = nil
+	return Restore(context.Background(), e.deps(), e.paths, Mode{UID: uid})
 }
 
 func (e *env) state() string {

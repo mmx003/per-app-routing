@@ -81,10 +81,14 @@ func TestRunStepFailureKeepsGroupOutOfMarks(t *testing.T) {
 			if !strings.Contains(e.stderr.String(), "группа vpn: "+tc.msg) {
 				t.Fatalf("stderr: %q", e.stderr.String())
 			}
-			if e.f.idx("SetMarks") >= 0 || len(e.f.marks) != 0 || e.f.idx("RuleAdd") >= 0 {
+			startFailed := tc.op == "Start"
+			if len(e.f.marks) != 0 || (!startFailed && (e.f.idx("SetMarks") >= 0 || e.f.idx("RuleAdd") >= 0)) {
 				t.Fatalf("метка группы без готового шага загружена: %v", e.f.log)
 			}
-			if tc.op != "RouteAdd" && e.f.idx("RouteAdd") >= 0 {
+			if startFailed && len(e.f.flags) != 0 {
+				t.Fatalf("флаг группы с несостоявшимся запуском остался открытым: %v", e.f.flags)
+			}
+			if tc.op != "RouteAdd" && !startFailed && e.f.idx("RouteAdd") >= 0 {
 				t.Fatalf("сеть группы строится при сбое юнита: %v", e.f.log)
 			}
 			delete(e.f.fail, tc.op)

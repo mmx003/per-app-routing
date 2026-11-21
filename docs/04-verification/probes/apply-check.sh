@@ -17,7 +17,7 @@ O() { nsenter --net=/run/netns/paout "$@"; }
 cleanup() {
   rmdir "$SYS/probe-test" 2>/dev/null
   systemctl stop "user@$TUID.service" 2>/dev/null
-  userdel -r "$TU" 2>/dev/null; rm -rf "$H" "$D"; ip netns del patest 2>/dev/null; ip netns del paout 2>/dev/null
+  userdel -r "$TU" 2>/dev/null; rm -rf "$H" "$D" "/run/per-app-routing/open/$TUID"; rmdir /run/per-app-routing/open /run/per-app-routing 2>/dev/null; ip netns del patest 2>/dev/null; ip netns del paout 2>/dev/null
   if [ "$(HS)" = "$HB" ]; then echo "== сеть хоста: ip rule, ip -6 rule и таблицы nft те же, что до пробы"; else echo "== НЕ ТАК: сеть хоста изменилась"; diff <(echo "$HB") <(HS) | head -20; FAIL=1; fi
   echo "== уборка: пользователь $(id "$TU" >/dev/null 2>&1 && echo ОСТАЛСЯ || echo удалён), netns $(ip netns list | grep -c -E 'patest|paout') осталось, каталог пробы $([ -d "$D" ] && echo ОСТАЛСЯ || echo удалён)"
   [ "$FAIL" = 0 ] && echo "== ИТОГ: все проверки пройдены" || echo "== ИТОГ: есть расхождения"
@@ -60,7 +60,7 @@ cnt() { C=$(O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{
 val() { echo "$C" | tr ' ' '\n' | grep "^$1=" | cut -d= -f2; }
 png() { local out; out=$("$@" 2>&1); [ $? = 0 ] && echo "ответ есть" || echo "нет ответа: $(echo "$out" | grep -m1 -i -E 'unreach|prohibit|filtered|denied|loss' | sed 's/^ *//')"; }
 grp() { sh -c 'echo $$ > "$0/cgroup.procs"; shift; exec "$@"' "$SYS/probe-test" x nsenter --net=/run/netns/patest "$@"; }
-apply() { T "$AP" "$CFG" "$ST" "$@"; local c=$?; echo "  код apply: $c"; return $c; }
+apply() { T "$AP" apply "$CFG" "$ST" "$@"; local c=$?; echo "  код apply: $c"; return $c; }
 snap() { { T ip rule show; T ip -6 rule show; T nft -a list table inet per_app_routing; T nft -a list table inet per_app_routing_nat; T ip route show table all; T ip -6 route show table all; stat -c '%Y %n' "$UNIT"; } 2>&1; }
 
 printf 'groups:\n  probe:\n    user: %s\n    exit: Probe\n' "$TU" > "$CFG"; chmod 600 "$CFG"
@@ -68,6 +68,8 @@ systemctl start "user@$TUID.service"; sleep 2
 
 echo "== 1. apply: трафик группы - в выход, вне группы - домашним шлюзом"
 apply Probe=vpn; ok "код apply" "$?" 0
+ok "хуки пробы записаны (drop-in, сервис, таймер, скрипт NM)" "$(ls "$D/system/user@$TUID.service.d" "$D/system" "$D/dispatcher.d" 2>/dev/null | grep -c -E '90-per-app-routing|per-app-routing-restore')" 5
+ok "в хосте хуки не тронуты" "$([ -e /etc/systemd/system/per-app-routing-restore.timer ] && echo тронуты || echo нет)" нет
 mkdir -p "$SYS/probe-test" || { echo "slice группы не запущен - стоп"; FAIL=1; exit 1; }
 T ip rule show | sed 's/^/  v4: /'; T ip -6 rule show | grep fwmark | sed 's/^/  v6: /'
 T nft list table inet per_app_routing | grep cgroupv2 | sed 's/^ *//; s/^/  /'
@@ -95,4 +97,5 @@ ok "ip rule с меткой (v4)" "$(T ip rule show | grep -c fwmark)" 0; ok "ip
 ok "таблиц nft утилиты" "$(T nft list tables | grep -c per_app_routing)" 0
 ok "файл юнита" "$([ -e "$UNIT" ] && echo есть || echo нет)" нет
 ok "юнит выключен" "$(asu systemctl --user is-enabled probe.slice 2>&1 | head -1 | grep -c -x enabled)" 0
+ok "хуки пробы сняты вместе с последней группой" "$(ls "$D/system" "$D/dispatcher.d" 2>/dev/null | grep -c -E '90-per-app-routing|per-app-routing-restore')" 0
 ok "запущенный slice остался до конца сессии" "$(asu systemctl --user is-active probe.slice 2>&1)" active

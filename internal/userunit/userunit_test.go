@@ -18,18 +18,21 @@ func ids() (uint32, uint32) { return uint32(os.Getuid()), uint32(os.Getgid()) } 
 
 func TestSliceUnitContent(t *testing.T) {
 	want := "# per-app-routing: slice группы vpn; файл ведёт утилита\n" +
-		"[Unit]\nDescription=per-app-routing group vpn\nRefuseManualStop=yes\n[Install]\nWantedBy=default.target\n"
-	if got := string(SliceUnit("vpn")); got != want {
+		"[Unit]\nDescription=per-app-routing group vpn\nRefuseManualStop=yes\nAssertPathExists=/run/per-app-routing/open/1000/vpn\n[Install]\nWantedBy=default.target\n"
+	if got := string(SliceUnit("vpn", 1000)); got != want {
 		t.Fatalf("SliceUnit =\n%s\nwant\n%s", got, want)
 	}
-	if !IsOwn(SliceUnit("x")) || IsOwn([]byte("[Unit]\n")) || IsOwn(nil) {
+	if !IsOwn(SliceUnit("x", 1)) || IsOwn([]byte("[Unit]\n")) || IsOwn(nil) {
 		t.Fatal("IsOwn не отличает свой файл")
 	}
 }
 
 func TestStatusFrom(t *testing.T) {
-	if s := statusFrom(map[string]any{"UnitFileState": "enabled", "ActiveState": "active"}); !s.Enabled || !s.Active {
+	if s := statusFrom(map[string]any{"UnitFileState": "enabled", "ActiveState": "active"}); !s.Enabled || !s.Active || s.NeedReload {
 		t.Fatalf("%+v", s)
+	}
+	if !statusFrom(map[string]any{"NeedDaemonReload": true}).NeedReload {
+		t.Fatal("NeedDaemonReload не прочитан")
 	}
 	for _, st := range []string{"", "disabled", "linked", "enabled-runtime"} {
 		if statusFrom(map[string]any{"UnitFileState": st}).Enabled {
@@ -50,7 +53,7 @@ func TestWriteSliceCreatesDirsWithOwnerAndIsIdempotent(t *testing.T) {
 	}
 	dir := filepath.Join(home, ".config/systemd/user")
 	got, err := os.ReadFile(filepath.Join(dir, "vpn.slice")) // #nosec G304 -- тест во временном каталоге
-	if err != nil || string(got) != string(SliceUnit("vpn")) {
+	if err != nil || string(got) != string(SliceUnit("vpn", uid)) {
 		t.Fatalf("файл = %q, %v", got, err)
 	}
 	for _, p := range []string{".config", ".config/systemd", ".config/systemd/user", ".config/systemd/user/vpn.slice"} {
@@ -492,5 +495,88 @@ func TestRemoveSliceRemovesLinkToOwnUnitInRelativeForm(t *testing.T) {
 	}
 	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ссылка на файл утилиты в относительной форме осталась: %v", err)
+	}
+}
+
+// Дом за симлинком: менеджер пишет ссылку wants через реальный путь дома (F16); мутация ветки /proc/self/fd в ownLinkTarget делает тест красным.
+func TestRemoveSliceRemovesWantsLinkWrittenThroughRealPathOfSymlinkedHome(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHome := filepath.Join(base, "var-home", "alice")
+	if err := os.MkdirAll(realHome, 0o755); err != nil { // #nosec G301 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home-alice")
+	if err := os.Symlink(realHome, home); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := ids()
+	if _, err := WriteSlice(home, uid, gid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	link := linkWants(t, realHome, filepath.Join(realHome, ".config/systemd/user/vpn.slice"))
+	removed, err := RemoveSlice(home, uid, "vpn")
+	if err != nil || !removed {
+		t.Fatalf("RemoveSlice = %v, %v, want removed=true", removed, err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ссылка default.target.wants на реальный путь дома осталась: %v", err)
+	}
+}
+
+func TestRemoveSliceRemovesRealPathLinkWhenOnlyTheLinkIsLeft(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHome := filepath.Join(base, "real")
+	home := filepath.Join(base, "link")
+	if err := os.MkdirAll(filepath.Join(realHome, ".config/systemd/user"), 0o755); err != nil { // #nosec G301 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realHome, home); err != nil {
+		t.Fatal(err)
+	}
+	link := linkWants(t, realHome, filepath.Join(realHome, ".config/systemd/user/vpn.slice"))
+	uid, _ := ids()
+	removed, err := RemoveSlice(home, uid, "vpn")
+	if err != nil || !removed {
+		t.Fatalf("RemoveSlice = %v, %v, want removed=true: снята только ссылка", removed, err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ссылка осталась: %v", err)
+	}
+}
+
+func TestFlagsOpenCloseAreScopedToUserAndWorldReadable(t *testing.T) {
+	f := Flags{Dir: filepath.Join(t.TempDir(), "run", "open")}
+	if err := f.Open(1000, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Open(1000, "work"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Open(1001, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	for p, mode := range map[string]os.FileMode{"1000": 0o755, "1000/vpn": 0o644, "": 0o755} {
+		fi, err := os.Stat(filepath.Join(f.Dir, p))
+		if err != nil || fi.Mode().Perm() != mode {
+			t.Fatalf("%q: %v, %v, want права %v", p, fi, err, mode)
+		}
+	}
+	if err := f.Close(1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.Dir, "1000/vpn")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("флаг 1000 остался: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.Dir, "1001/vpn")); err != nil {
+		t.Fatalf("флаг чужого uid снят: %v", err)
+	}
+	if err := f.Close(4242); err != nil {
+		t.Fatalf("снятие несуществующих флагов: %v", err)
 	}
 }

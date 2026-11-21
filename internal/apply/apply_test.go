@@ -105,9 +105,10 @@ func TestRunAppliesInOrderWithoutLeak(t *testing.T) {
 	}
 	f := e.f
 	order := []struct{ what, prefix string }{
-		{"запись юнита", "WriteUnit vpn"}, {"перечитывание", "Reload 1000"}, {"включение", "Enable vpn.slice"}, {"запуск", "Start vpn.slice"},
+		{"запись юнита", "WriteUnit vpn"}, {"перечитывание", "Reload 1000"}, {"включение", "Enable vpn.slice"},
 		{"masquerade", "SyncMasq"}, {"маршрут", "RouteAdd"}, {"lookup", "RuleAdd 2 prio=1000 mark=0x1000 lookup 1000"},
-		{"prohibit", "RuleAdd 2 prio=1001 mark=0x1000 prohibit"}, {"метка", "SetMarks vpn"},
+		{"prohibit", "RuleAdd 2 prio=1001 mark=0x1000 prohibit"}, {"страж", "SetMarks  guard=vpn"}, {"флаг", "FlagOpen vpn uid=1000"},
+		{"запуск", "Start vpn.slice"}, {"метка", "SetMarks vpn"},
 	}
 	prev := -1
 	for _, o := range order {

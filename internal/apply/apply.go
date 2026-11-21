@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -28,6 +29,7 @@ type group struct {
 	link   int
 	iface  string
 	failed bool
+	active bool
 	stale  []netlink.Rule
 }
 
@@ -47,6 +49,7 @@ type run struct {
 	ctx      context.Context
 	d        Deps
 	p        Paths
+	mode     Mode
 	code     int
 	changes  []string
 	snap     snapshot
@@ -54,12 +57,22 @@ type run struct {
 	managers map[uint32]managerSlot
 }
 
-// Run сводит систему к конфигу; результат - код возврата: 0 - всё применено, 1 - часть не применена, 3 - ошибка конфига, 4 - нет root.
-func Run(ctx context.Context, d Deps, p Paths) int {
-	r := &run{ctx: ctx, d: d, p: p, managers: map[uint32]managerSlot{}}
+// Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
+type Mode struct {
+	Restore bool
+	UID     *uint32
+}
+
+// Run сводит систему к конфигу (apply) или к снимку последнего применённого (Mode.Restore); результат - код возврата: 0 - всё применено, 1 - часть не применена, 3 - ошибка конфига, 4 - нет root.
+func Run(ctx context.Context, d Deps, p Paths, mode Mode) int {
+	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}}
 	defer r.closeManagers()
-	code := r.apply()
+	code := r.execute()
 	switch {
+	case mode.Restore:
+		for _, c := range r.changes {
+			_, _ = fmt.Fprintln(d.Stdout, r.prefix(journalNotice)+c)
+		}
 	case len(r.changes) > 0:
 		_, _ = fmt.Fprintln(d.Stdout, "изменения:")
 		for _, c := range r.changes {
@@ -71,11 +84,40 @@ func Run(ctx context.Context, d Deps, p Paths) int {
 	return code
 }
 
-func (r *run) logf(format string, a ...any) { _, _ = fmt.Fprintf(r.d.Stderr, format+"\n", a...) }
+// Приоритеты журнала: LogLevelMax=notice пропускает <4> и <5>.
+const (
+	journalWarning = "<4>"
+	journalNotice  = "<5>"
+)
+
+func (r *run) prefix(level string) string {
+	if r.d.Journal {
+		return level
+	}
+	return ""
+}
+
+func (r *run) logf(format string, a ...any) {
+	_, _ = fmt.Fprintf(r.d.Stderr, r.prefix(journalWarning)+format+"\n", a...)
+}
+
+// info - сообщение для оператора у ручного apply; восстановление из хука и таймера его не печатает: оно повторялось бы каждый период.
+func (r *run) info(format string, a ...any) {
+	if !r.mode.Restore {
+		r.logf(format, a...)
+	}
+}
 
 func (r *run) warnf(format string, a ...any) {
 	r.logf(format, a...)
 	r.code = max(r.code, CodePartial)
+}
+
+// softWarnf - предупреждение ручного apply с кодом 1; восстановление его молчит и код не меняет.
+func (r *run) softWarnf(format string, a ...any) {
+	if !r.mode.Restore {
+		r.warnf(format, a...)
+	}
 }
 
 func (r *run) changed(format string, a ...any) {
@@ -104,11 +146,22 @@ func (r *run) manager(uid uint32) (Manager, error) {
 	return m, err
 }
 
-func (r *run) apply() int {
+func (r *run) execute() int {
 	if r.d.Euid != 0 {
-		r.logf("pa apply: нужен root (sudo pa apply)")
+		if r.mode.Restore {
+			r.logf("pa restore: нужен root")
+		} else {
+			r.logf("pa apply: нужен root (sudo pa apply)")
+		}
 		return CodeNotRoot
 	}
+	if r.mode.Restore {
+		return r.restore()
+	}
+	return r.apply()
+}
+
+func (r *run) apply() int {
 	cfg, errs := config.Load(r.p.Config, config.Options{OwnerUID: r.d.OwnerUID, Lookup: r.d.Lookup})
 	if len(errs) > 0 {
 		for _, e := range errs {
@@ -132,9 +185,10 @@ func (r *run) apply() int {
 		r.logf("чтение системы: %v", err)
 		return CodePartial
 	}
-	groups := r.groups(cfg)
+	groups := r.groups(cfg.Groups)
 
 	cur := st.Clone()
+	cur.Applied = appliedOf(cfg.Groups)
 	r.allocate(groups, occ, &cur)
 	if !cur.Equal(st) {
 		if err := state.Save(r.p.StateDir, cur); err != nil {
@@ -145,14 +199,7 @@ func (r *run) apply() int {
 	}
 	saved := cur.Clone()
 
-	r.slices(groups)
-	r.syncMasq(groups, true)
-	for _, g := range groups {
-		if !g.failed {
-			r.tables(g)
-		}
-	}
-	marksOK := r.marks(groups)
+	marksOK := r.converge(groups)
 	if marksOK {
 		r.syncMasq(groups, false)
 		for _, g := range groups {
@@ -164,6 +211,79 @@ func (r *run) apply() int {
 	if !cur.Equal(saved) {
 		if err := state.Save(r.p.StateDir, cur); err != nil {
 			r.warnf("состояние: %v", err)
+		}
+	}
+	r.hooks(cur)
+	return r.code
+}
+
+// converge приводит систему к группам: юниты, masquerade, таблицы и ip rule, открытие slice, правило метки; результат - загружено ли правило метки.
+func (r *run) converge(groups []*group) bool {
+	r.units(groups)
+	r.syncMasq(groups, true)
+	for _, g := range groups {
+		if !g.failed {
+			r.tables(g)
+		}
+	}
+	r.open(groups)
+	return r.marks(groups)
+}
+
+func appliedOf(groups []config.Group) []state.AppliedGroup {
+	out := make([]state.AppliedGroup, 0, len(groups))
+	for _, c := range groups {
+		out = append(out, state.AppliedGroup{Name: c.Name, User: c.User, UID: c.UID, GID: c.GID, Home: c.Home, Exit: c.Exit, LAN: c.LAN, Strict: c.Strict})
+	}
+	return out
+}
+
+func configOf(applied []state.AppliedGroup) []config.Group {
+	out := make([]config.Group, 0, len(applied))
+	for _, x := range applied {
+		out = append(out, config.Group{Name: x.Name, User: x.User, Exit: x.Exit, LAN: x.LAN, Strict: x.Strict, UID: x.UID, GID: x.GID, Home: x.Home})
+	}
+	return out
+}
+
+// restore сводит систему к снимку последнего применённого: config.yaml не читается, номера и группы берутся из состояния.
+func (r *run) restore() int {
+	unlock, err := r.d.LockWait(r.ctx, r.p.StateDir)
+	if err != nil {
+		r.warnf("состояние: %v", err)
+		return CodePartial
+	}
+	defer unlock()
+	st, err := state.Load(r.p.StateDir)
+	if err != nil {
+		r.warnf("состояние: %v", err)
+		return CodePartial
+	}
+	if st.Applied == nil {
+		if len(st.Groups) > 0 {
+			r.warnf("снимка последнего применённого нет - выполните pa apply")
+			return CodePartial
+		}
+		return CodeOK
+	}
+	if _, err := r.snapshot(); err != nil {
+		r.warnf("чтение системы: %v", err)
+		return CodePartial
+	}
+	groups := r.groups(configOf(st.Applied))
+	for _, g := range groups {
+		sg, ok := st.Groups[g.cfg.Name]
+		g.num = sg
+		switch {
+		case !ok:
+			r.fail(g, "номеров нет в состоянии - выполните pa apply")
+		case r.mode.UID != nil && g.cfg.UID != *r.mode.UID:
+			g.failed = true
+		}
+	}
+	if marksOK := r.converge(groups); marksOK {
+		for _, g := range groups {
+			r.dropStale(g)
 		}
 	}
 	return r.code
@@ -181,7 +301,7 @@ func (r *run) snapshot() (*state.Occupied, error) {
 	for _, f := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		rules, err := r.d.Net.Rules(f)
 		if errors.Is(err, unix.EAFNOSUPPORT) && f == netlink.FAMILY_V6 {
-			r.warnf("IPv6 в ядре отключён: правила только для IPv4")
+			r.softWarnf("IPv6 в ядре отключён: правила только для IPv4")
 			continue
 		}
 		if err != nil {
@@ -220,10 +340,10 @@ func (r *run) snapshot() (*state.Occupied, error) {
 	return occ, nil
 }
 
-func (r *run) groups(cfg config.Config) []*group {
+func (r *run) groups(cfgs []config.Group) []*group {
 	var names []string
 	seen := map[string]bool{}
-	for _, c := range cfg.Groups {
+	for _, c := range cfgs {
 		if !seen[c.Exit] {
 			seen[c.Exit] = true
 			names = append(names, c.Exit)
@@ -237,8 +357,8 @@ func (r *run) groups(cfg config.Config) []*group {
 			exits = map[string]nm.Exit{}
 		}
 	}
-	out := make([]*group, 0, len(cfg.Groups))
-	for _, c := range cfg.Groups {
+	out := make([]*group, 0, len(cfgs))
+	for _, c := range cfgs {
 		g := &group{cfg: c, path: r.d.SlicePath(c)}
 		e := exits[c.Exit]
 		switch {
@@ -251,7 +371,7 @@ func (r *run) groups(cfg config.Config) []*group {
 				g.link, g.iface = idx, e.Iface
 			}
 		default:
-			r.logf("группа %s: соединение %q не активно: в таблице группы нет default-маршрута", c.Name, c.Exit)
+			r.info("группа %s: соединение %q не активно: в таблице группы нет default-маршрута", c.Name, c.Exit)
 		}
 		out = append(out, g)
 	}
@@ -308,7 +428,7 @@ func (r *run) warnTaken(name string, sg state.Group) {
 	}
 }
 
-func (r *run) slices(groups []*group) {
+func (r *run) units(groups []*group) {
 	byUID := map[uint32][]*group{}
 	for _, g := range groups {
 		if !g.failed {
@@ -320,9 +440,12 @@ func (r *run) slices(groups []*group) {
 		m, err := r.manager(uid)
 		if err != nil {
 			for _, g := range list {
-				if errors.Is(err, userunit.ErrNotRunning) {
+				switch {
+				case errors.Is(err, userunit.ErrNotRunning) && r.mode.Restore:
+					g.failed = true
+				case errors.Is(err, userunit.ErrNotRunning):
 					r.fail(g, "пропущена - менеджер пользователя %s не запущен (не вошёл)", g.cfg.User)
-				} else {
+				default:
 					r.fail(g, "пропущена - менеджер пользователя %s: %v", g.cfg.User, err)
 				}
 			}
@@ -351,13 +474,14 @@ func (r *run) slices(groups []*group) {
 		}
 		for _, g := range list {
 			if !g.failed {
-				r.bringUp(m, g)
+				r.enable(m, g)
 			}
 		}
 	}
 }
 
-func (r *run) bringUp(m Manager, g *group) {
+// enable включает юнит slice группы и запоминает, запущен ли он: запуск - в open, когда для slice готовы таблица и правила.
+func (r *run) enable(m Manager, g *group) {
 	unit := userunit.UnitName(g.cfg.Name)
 	s, err := m.Status(r.ctx, unit)
 	if err != nil {
@@ -371,11 +495,44 @@ func (r *run) bringUp(m Manager, g *group) {
 		}
 		r.changed("группа %s: юнит %s включён", g.cfg.Name, unit)
 	}
-	if !s.Active {
-		if err := m.Start(r.ctx, unit); err != nil {
-			r.fail(g, "запуск юнита %s: %v", unit, err)
-			return
+	g.active = s.Active
+}
+
+// open запускает slice групп, которые не запущены: страж метки, затем флаг (без него slice не стартует), затем Start; правило группы встанет на место стража в marks.
+func (r *run) open(groups []*group) {
+	for _, g := range groups {
+		if g.failed || g.active {
+			continue
 		}
+		m, err := r.manager(g.cfg.UID)
+		if err != nil {
+			r.fail(g, "менеджер пользователя %s: %v", g.cfg.User, err)
+			continue
+		}
+		loaded, err := r.d.NFT.Marks()
+		if err != nil {
+			r.fail(g, "правила меток: чтение: %v", err)
+			continue
+		}
+		want, _ := r.wantMarks(groups, loaded, true)
+		guard := nftmark.Guard{Name: g.cfg.Name, Parent: path.Dir(g.path), Mark: g.num.Mark}
+		if err := r.d.NFT.SetMarks(want, []nftmark.Guard{guard}); err != nil {
+			r.fail(g, "страж метки: %v", err)
+			continue
+		}
+		if err := r.d.Flags.Open(g.cfg.UID, g.cfg.Name); err != nil {
+			r.fail(g, "%v", err)
+			continue
+		}
+		unit := userunit.UnitName(g.cfg.Name)
+		if err := m.Start(r.ctx, unit); err != nil {
+			if derr := r.d.Flags.Drop(g.cfg.UID, g.cfg.Name); derr != nil {
+				r.logf("%v", derr)
+			}
+			r.fail(g, "запуск юнита %s: %v", unit, err)
+			continue
+		}
+		g.active = true
 		r.changed("группа %s: юнит %s запущен", g.cfg.Name, unit)
 	}
 }
@@ -454,7 +611,7 @@ func (r *run) tableRoutes(table int) ([]netlink.Route, error) {
 func (r *run) tables(g *group) {
 	want, warns := route.Desired(r.snap.main, route.Intent{Table: g.num.Table, ExitLink: g.link, LoLink: r.snap.lo, LAN: g.cfg.LAN})
 	for _, w := range warns {
-		r.logf("группа %s: %s", g.cfg.Name, w)
+		r.info("группа %s: %s", g.cfg.Name, w)
 	}
 	have, err := r.tableRoutes(g.num.Table)
 	if err != nil {
@@ -507,12 +664,8 @@ func (r *run) dropStale(g *group) {
 	}
 }
 
-func (r *run) marks(groups []*group) bool {
-	loaded, err := r.d.NFT.Marks()
-	if err != nil {
-		r.warnf("правила меток: чтение: %v", err)
-		return false
-	}
+// wantMarks - правила меток групп, чей slice сейчас есть; quiet - не предупреждать об отсутствующем slice (группа ещё открывается).
+func (r *run) wantMarks(groups []*group, loaded map[string]nftmark.LoadedRule, quiet bool) ([]nftmark.Group, map[string]uint64) {
 	var want []nftmark.Group
 	ids := map[string]uint64{}
 	for _, g := range groups {
@@ -525,7 +678,7 @@ func (r *run) marks(groups []*group) bool {
 		}
 		id, err := r.d.NFT.CgroupID(g.path)
 		if err != nil {
-			if !g.failed {
+			if !g.failed && !quiet {
 				r.warnf("группа %s: slice не найден, правило метки не загружено: %v", name, err)
 			}
 			continue
@@ -533,10 +686,20 @@ func (r *run) marks(groups []*group) bool {
 		ids[name] = id
 		want = append(want, nftmark.Group{Name: name, Path: g.path, Mark: g.num.Mark})
 	}
+	return want, ids
+}
+
+func (r *run) marks(groups []*group) bool {
+	loaded, err := r.d.NFT.Marks()
+	if err != nil {
+		r.warnf("правила меток: чтение: %v", err)
+		return false
+	}
+	want, ids := r.wantMarks(groups, loaded, false)
 	if sameMarks(loaded, want, ids) {
 		return true
 	}
-	if err := r.d.NFT.SetMarks(want); err != nil {
+	if err := r.d.NFT.SetMarks(want, nil); err != nil {
 		r.warnf("правила меток: %v", err)
 		return false
 	}

@@ -27,12 +27,15 @@ var dialLimit = callLimit
 type Status struct {
 	Enabled bool
 	Active  bool
+	// NeedReload - файлы юнита на диске новее загруженных (NeedDaemonReload).
+	NeedReload bool
 }
 
 func statusFrom(props map[string]any) Status {
 	state, _ := props["UnitFileState"].(string)
 	active, _ := props["ActiveState"].(string)
-	return Status{Enabled: state == "enabled", Active: active == "active"}
+	reload, _ := props["NeedDaemonReload"].(bool)
+	return Status{Enabled: state == "enabled", Active: active == "active", NeedReload: reload}
 }
 
 // Client - соединение с менеджером systemd пользователя.
@@ -162,19 +165,65 @@ func (m *Client) Disable(ctx context.Context, unit string) error {
 
 // Start запускает юнит и ждёт завершения задания: результат не done - ошибка.
 func (m *Client) Start(ctx context.Context, unit string) error {
+	return m.job(ctx, "запуск", unit, m.c.StartUnitContext)
+}
+
+// Stop останавливает юнит и ждёт завершения задания.
+func (m *Client) Stop(ctx context.Context, unit string) error {
+	return m.job(ctx, "остановка", unit, m.c.StopUnitContext)
+}
+
+type jobFunc func(ctx context.Context, name, mode string, ch chan<- string) (int, error)
+
+func (m *Client) job(ctx context.Context, what, unit string, start jobFunc) error {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
 	done := make(chan string, 1)
-	if _, err := m.c.StartUnitContext(ctx, unit, "replace", done); err != nil {
+	if _, err := start(ctx, unit, "replace", done); err != nil {
 		return err
 	}
 	select {
 	case res := <-done:
 		if res != "done" {
-			return fmt.Errorf("запуск %s: задание завершилось как %s", unit, res)
+			return fmt.Errorf("%s %s: задание завершилось как %s", what, unit, res)
 		}
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("запуск %s: %w", unit, ctx.Err())
+		return fmt.Errorf("%s %s: %w", what, unit, ctx.Err())
+	}
+}
+
+// Enqueue ставит запуск юнита в очередь и не ждёт задания; запуск уже стоящего или идущего юнита systemd сливает с ним ("replace").
+func (m *Client) Enqueue(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	_, err := m.c.StartUnitContext(ctx, unit, "replace", nil)
+	return err
+}
+
+// DialSystem подключается к системному менеджеру systemd (закрытый сокет /run/systemd/private, от root); вызовы те же, что у менеджера пользователя.
+func DialSystem(ctx context.Context) (*Client, error) {
+	type res struct {
+		c   *sd.Conn
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := sd.NewSystemdConnectionContext(ctx)
+		ch <- res{c, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, fmt.Errorf("системный менеджер systemd: %w", r.err)
+		}
+		return &Client{c: r.c}, nil
+	case <-time.After(dialLimit):
+		go func() {
+			if r := <-ch; r.c != nil {
+				r.c.Close()
+			}
+		}()
+		return nil, errors.New("системный менеджер systemd: нет ответа")
 	}
 }
