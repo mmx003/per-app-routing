@@ -24,17 +24,23 @@ relates_to: BR-003, ADR-0001, ADR-0002, ADR-0003, ADR-0004, NFR-001, NFR-002, NF
 | 11 | IPv6 мимо группы | там же, этапы 8-9 | Без `ip -6 rule` IPv6 группы уходит домашним шлюзом; с парой `ip -6 rule` - в туннель с верным адресом | `ip rule` и `prohibit` для обоих семейств обязательны (ADR-0001, п. 10) |
 | 12 | Правило после пересоздания slice | там же, этапы 10-11 | Старое правило не совпадает: трафик группы **тихо уходит домашним шлюзом, несмотря на `strict`**; после перезагрузки правила - снова в туннель | Защита от пересоздания (ADR-0001, п. 11); пп. 11 б-в - [вывод], проверить на скелете |
 | 13 | Chromium и Electron выводят свои процессы из группы | Наблюдение за работающими приложениями без root: `systemctl --user list-units 'app-*'`, `cgroup.procs` их scope, `systemctl --user show -p Slice -p DropInPaths` | Chrome и Cyborg переносят главный процесс и потомков (`claude`, MCP) в новые `app.slice/app-<id>-<pid>.scope`; drop-in из `app-cyborg-.scope.d` к таким scope применяется (`DropInPaths`) | Обёртка `run` их не удерживает; группа задаётся drop-in по префиксу `app-<id>-` (ADR-0001, пп. 3, 12) |
+| 14 | Автозапуск идёт службой, а не scope | `probes/unit-name-check.sh` (без root): служба `app-pacheck@autostart.service` с `Slice=app.slice`, как у `systemd-xdg-autostart-generator`, и drop-in `app-pacheck@.service.d` | Служба в `pacheck.slice`: drop-in перебивает `Slice=` юнита | Drop-in `app-<id>@.service.d` в наборе (ADR-0001, п. 3) |
+| 15 | `-` в id приложения | там же: scope `app-gnome-org.pa\x2dcheck-4242.scope`, drop-in `app-gnome-org.pa\x2dcheck-.scope.d` | В группе | Экранирование id как в KIO и libgnome-desktop: всё, кроме букв, цифр и `:_.`, - `\xNN` |
+| 16 | Схемы имён KDE 6 и GNOME | Исходники KIO (`systemdprocessrunner.cpp`, `kprocessrunner.cpp`) и libgnome-desktop (`gnome-systemd.c`), строка `app-gnome-%s-%d.scope` в установленной библиотеке | KDE 6: служба `app-<id>@<uuid>.service` со `Slice=app.slice`; GNOME: scope `app-gnome-<id>-<pid>.scope` без `Slice` | Оба префикса в наборе (ADR-0001, п. 3); вживую не проверено |
+| 17 | Chromium уходит из группы при запуске не из меню | `probes/unit-name-check.sh`, `probes/chrome-move-timing.sh` (без root, Chrome headless, временный профиль) | Из терминала и с любым `CHROME_DESKTOP` - всегда `app-com.google.Chrome-<pid>.scope`; уход через 146-154 мс после старта (5 запусков) | Префикс по id всех ярлыков с тем же исполняемым файлом (ADR-0001, п. 3); `run` следит за новыми юнитами без таймера (п. 13) |
+| 18 | D-Bus-активация (`DBusActivatable=true`) | `probes/dbus-activation-check.sh` (без root), исходник KIO | `dbus-daemon` держит активированные им программы в `dbus.service` (`ibus-portal`, `goa-daemon`, `snap userd`); KDE 5.115 запускает Characters по `Exec=` в `app-org.gnome.Characters-<uuid>.scope`; KIO KDE 6 и GNOME активируют через шину | В первой версии не поддерживается, интерфейс предупреждает (ADR-0001, п. 15) |
 
 ## Решено оператором
 
-- **Как приложение попадает в группу** (риски 3, 4, 13): drop-in systemd по префиксу имени scope для всех
-  приложений; копия `.desktop` с обёрнутым `Exec=` отвергнута (ADR-0001, п. 3; tui.md, «Добавление ярлыка»).
+- **Как приложение попадает в группу** (риски 3, 4, 13-17): набор drop-in systemd по всем схемам имён юнитов
+  запускателей; копия `.desktop` с обёрнутым `Exec=` отвергнута (ADR-0001, п. 3; tui.md, «Добавление ярлыка»).
+- **Проверка в `run`** (риск 17): слежение за новыми юнитами, пока команда работает, без таймера (ADR-0001, п. 13).
+- **Выпадение из группы видно**: страховочная сверка ищет юниты приложений групп вне их slice (ADR-0001, п. 14).
+- **D-Bus-активация** (риск 18): в первой версии не поддерживается, предупреждение (ADR-0001, п. 15).
 - **DNS приложений группы** (BRD, OQ-1): в первой версии - системный резолвер, запросы DNS идут мимо выхода группы.
 
 ## Открыто
 
-- Префикс drop-in для GNOME (`app-gnome-<id>-`) - проверить на машине с GNOME.
-- Автозапуск (`app-<id>@autostart.service`) и D-Bus-активация (`DBusActivatable=true`): юниты не scope,
-  drop-in по `.scope` их не ловит - механизм не проверен.
-- Electron-приложение, запущенное из терминала через `run`: ловит ли его scope префикс `app-<id>-`.
+- Живая проверка схем KDE 6 и GNOME (риск 16) и flatpak - на машинах с этими средами.
+- Electron-приложение, запущенное из терминала: та же схема имени, что у Chrome (риск 17), - не проверено.
 - Живая проверка `google/nftables` и защиты от пересоздания slice (ADR-0001, п. 11 б-в) - на скелете.
