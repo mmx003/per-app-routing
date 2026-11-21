@@ -1,0 +1,159 @@
+// Package nm находит устройство активного соединения NetworkManager по его имени; только чтение свойств по D-Bus.
+package nm
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+const (
+	dest       = "org.freedesktop.NetworkManager"
+	managerObj = dbus.ObjectPath("/org/freedesktop/NetworkManager")
+	ifManager  = "org.freedesktop.NetworkManager"
+	ifActive   = "org.freedesktop.NetworkManager.Connection.Active"
+	ifDevice   = "org.freedesktop.NetworkManager.Device"
+	stateUp    = 2 // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+	noObject   = dbus.ObjectPath("/")
+	callLimit  = 10 * time.Second
+)
+
+// Exit - состояние выхода группы: соединение по имени.
+type Exit struct {
+	Active bool
+	Iface  string // устройство, по которому идёт трафик соединения
+	Err    error  // выход нельзя определить однозначно
+}
+
+type activeConn struct {
+	ID      string
+	State   uint32
+	Devices []dbus.ObjectPath
+	Ip4     dbus.ObjectPath
+	Ip6     dbus.ObjectPath
+}
+
+type device struct {
+	Path    dbus.ObjectPath
+	Ip4     dbus.ObjectPath
+	Ip6     dbus.ObjectPath
+	IPIface string
+	Iface   string
+}
+
+func str(p map[string]dbus.Variant, k string) string {
+	s, _ := p[k].Value().(string)
+	return s
+}
+
+func obj(p map[string]dbus.Variant, k string) dbus.ObjectPath {
+	o, _ := p[k].Value().(dbus.ObjectPath)
+	return o
+}
+
+func parseActive(p map[string]dbus.Variant) activeConn {
+	st, _ := p["State"].Value().(uint32)
+	devs, _ := p["Devices"].Value().([]dbus.ObjectPath)
+	return activeConn{ID: str(p, "Id"), State: st, Devices: devs, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config")}
+}
+
+func parseDevice(path dbus.ObjectPath, p map[string]dbus.Variant) device {
+	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface")}
+}
+
+func (d device) name() string {
+	if d.IPIface != "" {
+		return d.IPIface
+	}
+	return d.Iface
+}
+
+// pickIface ищет устройство по совпадению конфигурации IP, а не по Devices: у VPN в Devices родительский Wi-Fi, а туннель - отдельное устройство.
+func pickIface(ac activeConn, devs []device) string {
+	for _, d := range devs {
+		if (ac.Ip4 != "" && ac.Ip4 != noObject && d.Ip4 == ac.Ip4) || (ac.Ip6 != "" && ac.Ip6 != noObject && d.Ip6 == ac.Ip6) {
+			if n := d.name(); n != "" {
+				return n
+			}
+		}
+	}
+	if len(ac.Devices) == 0 {
+		return ""
+	}
+	for _, d := range devs {
+		if d.Path == ac.Devices[0] {
+			return d.name()
+		}
+	}
+	return ""
+}
+
+// resolve: нет активного соединения или устройства - выход не активен, два активных с одним именем - неоднозначно.
+func resolve(names []string, acs []activeConn, devs []device) map[string]Exit {
+	out := make(map[string]Exit, len(names))
+	for _, name := range names {
+		var found []activeConn
+		for _, ac := range acs {
+			if ac.ID == name && ac.State == stateUp {
+				found = append(found, ac)
+			}
+		}
+		switch len(found) {
+		case 0:
+			out[name] = Exit{}
+		case 1:
+			if iface := pickIface(found[0], devs); iface != "" {
+				out[name] = Exit{Active: true, Iface: iface}
+			} else {
+				out[name] = Exit{}
+			}
+		default:
+			out[name] = Exit{Err: fmt.Errorf("неоднозначно: активных соединений %q - %d", name, len(found))}
+		}
+	}
+	return out
+}
+
+// Live - NetworkManager на системной шине.
+type Live struct{}
+
+// Resolve читает состояние выходов; шина или NetworkManager недоступны - ошибка.
+func (Live) Resolve(ctx context.Context, names []string) (map[string]Exit, error) {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("системная шина: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	getAll := func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
+		var props map[string]dbus.Variant
+		err := conn.Object(dest, path).CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
+		return props, err
+	}
+	mgr, err := getAll(managerObj, ifManager)
+	if err != nil {
+		return nil, fmt.Errorf("NetworkManager: %w", err)
+	}
+	var acs []activeConn
+	paths, _ := mgr["ActiveConnections"].Value().([]dbus.ObjectPath)
+	for _, p := range paths {
+		props, err := getAll(p, ifActive)
+		if err != nil {
+			return nil, fmt.Errorf("соединение %s: %w", p, err)
+		}
+		acs = append(acs, parseActive(props))
+	}
+	var devs []device
+	devPaths, _ := mgr["AllDevices"].Value().([]dbus.ObjectPath)
+	for _, p := range devPaths {
+		props, err := getAll(p, ifDevice)
+		if err != nil {
+			return nil, fmt.Errorf("устройство %s: %w", p, err)
+		}
+		devs = append(devs, parseDevice(p, props))
+	}
+	return resolve(names, acs, devs), nil
+}

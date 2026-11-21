@@ -1,0 +1,121 @@
+package userunit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"time"
+
+	sd "github.com/coreos/go-systemd/v22/dbus"
+	godbus "github.com/godbus/dbus/v5"
+	"golang.org/x/sys/unix"
+)
+
+// ErrNotRunning - менеджер пользователя не запущен: пользователь не вошёл.
+var ErrNotRunning = errors.New("менеджер пользователя не запущен")
+
+const callLimit = 10 * time.Second
+
+// Status - состояние юнита в менеджере пользователя.
+type Status struct {
+	Enabled bool
+	Active  bool
+}
+
+func statusFrom(props map[string]any) Status {
+	state, _ := props["UnitFileState"].(string)
+	active, _ := props["ActiveState"].(string)
+	return Status{Enabled: state == "enabled", Active: active == "active"}
+}
+
+// Client - соединение с менеджером systemd пользователя.
+type Client struct{ c *sd.Conn }
+
+// Dial подключается к закрытому сокету менеджера пользователя runDir/<uid>/systemd/private от root; сокета нет или отказ - ErrNotRunning.
+func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
+	sock := fmt.Sprintf("%s/%d/systemd/private", runDir, uid)
+	if _, err := os.Stat(sock); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotRunning
+		}
+		return nil, err
+	}
+	c, err := sd.NewConnection(func() (*godbus.Conn, error) {
+		conn, err := godbus.Dial("unix:path="+sock, godbus.WithContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.Auth([]godbus.Auth{godbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	})
+	if err != nil {
+		var ne *net.OpError
+		if errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT) || (errors.As(err, &ne) && errors.Is(ne.Err, unix.ECONNREFUSED)) {
+			return nil, ErrNotRunning
+		}
+		return nil, fmt.Errorf("менеджер пользователя %d: %w", uid, err)
+	}
+	return &Client{c: c}, nil
+}
+
+// Close закрывает соединение.
+func (m *Client) Close() { m.c.Close() }
+
+// Reload перечитывает юниты менеджера.
+func (m *Client) Reload(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	return m.c.ReloadContext(ctx)
+}
+
+// Status читает состояние юнита: включён ли и запущен ли.
+func (m *Client) Status(ctx context.Context, unit string) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	props, err := m.c.GetUnitPropertiesContext(ctx, unit)
+	if err != nil {
+		return Status{}, err
+	}
+	return statusFrom(props), nil
+}
+
+// Enable включает юнит: симлинк в default.target.wants создаёт сам менеджер от пользователя.
+func (m *Client) Enable(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	_, _, err := m.c.EnableUnitFilesContext(ctx, []string{unit}, false, false)
+	return err
+}
+
+// Disable выключает юнит.
+func (m *Client) Disable(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	_, err := m.c.DisableUnitFilesContext(ctx, []string{unit}, false)
+	return err
+}
+
+// Start запускает юнит и ждёт завершения задания: результат не done - ошибка.
+func (m *Client) Start(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	done := make(chan string, 1)
+	if _, err := m.c.StartUnitContext(ctx, unit, "replace", done); err != nil {
+		return err
+	}
+	select {
+	case res := <-done:
+		if res != "done" {
+			return fmt.Errorf("запуск %s: задание завершилось как %s", unit, res)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("запуск %s: %w", unit, ctx.Err())
+	}
+}

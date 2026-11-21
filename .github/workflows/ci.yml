@@ -15,7 +15,13 @@ jobs:
       - name: build (статический бинарник)
         run: CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
       - run: go vet ./...
+      - name: окружение для netns-тестов
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          sudo modprobe -a dummy nf_tables nft_socket nft_masq nft_chain_nat
       - run: go test -race ./...
+        env:
+          PA_REQUIRE_NETNS: "1"
       - run: go tool golangci-lint run
       - name: аудит зависимостей
         run: go tool govulncheck ./...

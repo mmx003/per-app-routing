@@ -1,0 +1,203 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func lookupOK(name string) (User, error) {
+	if name == "ghost" {
+		return User{}, errors.New("unknown user")
+	}
+	return User{UID: 1000, GID: 1000, Home: "/home/" + name}, nil
+}
+
+func parse(t *testing.T, src string) (Config, []string) {
+	t.Helper()
+	cfg, errs := Parse("c.yaml", []byte(src), lookupOK)
+	var msgs []string
+	for _, e := range errs {
+		msgs = append(msgs, e.Error())
+	}
+	return cfg, msgs
+}
+
+func wantErr(t *testing.T, msgs []string, sub string) {
+	t.Helper()
+	for _, m := range msgs {
+		if strings.Contains(m, sub) {
+			return
+		}
+	}
+	t.Fatalf("ошибки %q: нет %q", msgs, sub)
+}
+
+func TestMinimalGroupGetsDefaults(t *testing.T) {
+	cfg, errs := parse(t, "groups:\n  vpn:\n    user: alice\n    exit: office\n")
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	g := cfg.Groups[0]
+	if !g.LAN || !g.Strict || g.Name != "vpn" || g.User != "alice" || g.Exit != "office" || g.UID != 1000 || g.Home != "/home/alice" || g.Line != 2 {
+		t.Fatalf("group = %+v, want lan=true strict=true и данные пользователя", g)
+	}
+}
+
+func TestExplicitFlagsAndSortedGroups(t *testing.T) {
+	cfg, errs := parse(t, "groups:\n  zed: {user: a, exit: x, lan: false, strict: false}\n  abc: {user: a, exit: y}\n")
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if cfg.Groups[0].Name != "abc" || cfg.Groups[1].LAN || cfg.Groups[1].Strict {
+		t.Fatalf("groups = %+v, want abc первой, у zed lan=false strict=false", cfg.Groups)
+	}
+}
+
+func TestEmptyGroupsMeansNoGroups(t *testing.T) {
+	for _, src := range []string{"groups:\n", "groups: {}\n"} {
+		cfg, errs := parse(t, src)
+		if len(errs) != 0 || len(cfg.Groups) != 0 {
+			t.Errorf("%q: %v %v, want пустой конфиг без ошибок", src, cfg, errs)
+		}
+	}
+}
+
+func TestEmptyFileIsError(t *testing.T) {
+	if _, errs := parse(t, ""); len(errs) != 1 {
+		t.Fatalf("пустой файл: %v, want ошибка: пустой файл не должен снимать все группы", errs)
+	}
+}
+
+func TestRoutesFieldRejectedWithLine(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn:\n    user: a\n    exit: x\n    routes: [1]\n")
+	wantErr(t, errs, "c.yaml:5:5: неизвестное поле routes")
+}
+
+func TestDuplicateGroupNameReportsSecondLine(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn: {user: a, exit: x}\n  vpn: {user: a, exit: y}\n")
+	wantErr(t, errs, "c.yaml:3:3: повтор группа \"vpn\" (первый раз в строке 2)")
+}
+
+func TestDuplicateFieldAndTopLevel(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn:\n    user: a\n    user: b\n    exit: x\n")
+	wantErr(t, errs, "c.yaml:4:5: повтор поле \"user\"")
+	_, errs = parse(t, "groups: {}\ngroups: {}\n")
+	wantErr(t, errs, "c.yaml:2:1: повтор поле \"groups\"")
+}
+
+func TestBoolMustBeTrueOrFalse(t *testing.T) {
+	for _, v := range []string{"yes", "1", "\"true\"", "on"} {
+		_, errs := parse(t, "groups:\n  vpn: {user: a, exit: x, strict: "+v+"}\n")
+		wantErr(t, errs, "нужно true или false")
+	}
+}
+
+func TestExitRequiredAndNonEmpty(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn: {user: a}\n")
+	wantErr(t, errs, "c.yaml:2:3: у группы vpn нет поля exit")
+	_, errs = parse(t, "groups:\n  vpn: {user: a, exit: \"\"}\n")
+	wantErr(t, errs, "пустое поле exit")
+	_, errs = parse(t, "groups:\n  vpn: {exit: x}\n")
+	wantErr(t, errs, "у группы vpn нет поля user")
+}
+
+func TestUnknownUserPointsAtUserValue(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn:\n    user: ghost\n    exit: x\n")
+	wantErr(t, errs, "c.yaml:3:11: пользователь \"ghost\" не найден")
+}
+
+func TestAllErrorsCollected(t *testing.T) {
+	_, errs := parse(t, "groups:\n  my-vpn: {user: a, exit: x}\n  other: {user: ghost, exit: x, bogus: 1}\n")
+	if len(errs) != 3 {
+		t.Fatalf("errs = %q, want три ошибки: имя, пользователь, поле", errs)
+	}
+	wantErr(t, errs, "c.yaml:2:3: имя группы")
+	wantErr(t, errs, "c.yaml:3:")
+}
+
+func TestSyntaxErrorHasLine(t *testing.T) {
+	_, errs := parse(t, "groups:\n  vpn: [\n")
+	if len(errs) != 1 || !strings.HasPrefix(errs[0], "c.yaml:") || !strings.Contains(errs[0], "yaml:") {
+		t.Fatalf("errs = %q, want c.yaml:<строка>: yaml: ...", errs)
+	}
+}
+
+func TestAliasesRejected(t *testing.T) {
+	_, errs := parse(t, "groups:\n  a: &x {user: u, exit: e}\n  b: *x\n")
+	wantErr(t, errs, "алиасы")
+}
+
+func TestGroupNames(t *testing.T) {
+	cases := map[string]bool{
+		"vpn_2": true, "a": true, "my-vpn": false, "Vpn": false, "app": false, "background": false, "session": false,
+		"user": false, "system": false, "machine": false, "init": false, strings.Repeat("a", 32): true, strings.Repeat("a", 33): false, "": false,
+	}
+	for name, ok := range cases {
+		_, errs := parse(t, "groups:\n  \""+name+"\": {user: a, exit: x}\n")
+		if (len(errs) == 0) != ok {
+			t.Errorf("имя %q: ошибки %q, принято должно быть %v", name, errs, ok)
+		}
+	}
+}
+
+func writeCfg(t *testing.T, mode os.FileMode, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const okBody = "groups:\n  vpn: {user: a, exit: x}\n"
+
+func TestLoadRejectsWritableByOthers(t *testing.T) {
+	for _, mode := range []os.FileMode{0o666, 0o664, 0o602} {
+		_, errs := Load(writeCfg(t, mode, okBody), Options{OwnerUID: uint32(os.Getuid()), Lookup: lookupOK}) // #nosec G115 -- uid процесса неотрицателен
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "запись для группы и остальных запрещена") {
+			t.Errorf("mode %o: %v, want отказ по правам", mode, errs)
+		}
+	}
+}
+
+func TestLoadRejectsForeignOwner(t *testing.T) {
+	_, errs := Load(writeCfg(t, 0o644, okBody), Options{OwnerUID: uint32(os.Getuid()) + 1, Lookup: lookupOK}) // #nosec G115 -- uid процесса неотрицателен
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "владелец файла") {
+		t.Fatalf("errs = %v, want отказ по владельцу", errs)
+	}
+}
+
+func TestLoadAcceptsOwnedFileAndSymlinkToIt(t *testing.T) {
+	p := writeCfg(t, 0o644, okBody)
+	o := Options{OwnerUID: uint32(os.Getuid()), Lookup: lookupOK} // #nosec G115 -- uid процесса неотрицателен
+	if cfg, errs := Load(p, o); len(errs) != 0 || len(cfg.Groups) != 1 {
+		t.Fatalf("Load = %v %v", cfg, errs)
+	}
+	link := filepath.Join(t.TempDir(), "link.yaml")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, errs := Load(link, o); len(errs) != 0 || len(cfg.Groups) != 1 {
+		t.Fatalf("Load по симлинку = %v %v, want проверка цели", cfg, errs)
+	}
+}
+
+func TestLoadMissingAndOversizeAndNotRegular(t *testing.T) {
+	o := Options{OwnerUID: uint32(os.Getuid()), Lookup: lookupOK} // #nosec G115 -- uid процесса неотрицателен
+	if _, errs := Load(filepath.Join(t.TempDir(), "none.yaml"), o); len(errs) != 1 || !strings.HasPrefix(errs[0].Error(), "нет конфига ") {
+		t.Fatalf("нет файла: %v", errs)
+	}
+	big := writeCfg(t, 0o644, okBody+"# "+strings.Repeat("x", MaxSize))
+	if _, errs := Load(big, o); len(errs) != 1 || !strings.Contains(errs[0].Error(), "размер больше") {
+		t.Fatalf("большой файл: %v", errs)
+	}
+	if _, errs := Load(t.TempDir(), o); len(errs) != 1 || !strings.Contains(errs[0].Error(), "не обычный файл") {
+		t.Fatalf("каталог: %v", errs)
+	}
+}

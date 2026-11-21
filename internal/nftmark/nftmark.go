@@ -102,33 +102,85 @@ func Apply(c *nftables.Conn, table, root string, groups []Group) error {
 	return c.Flush()
 }
 
-// Check сверяет загруженные правила таблицы с текущими slice групп.
-func Check(c *nftables.Conn, table, root string, groups []Group) ([]Status, error) {
+// Remove удаляет таблицу меток целиком; таблицы нет - не ошибка.
+func Remove(c *nftables.Conn, table string) error {
+	c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: table})
+	if err := c.Flush(); err != nil && !isMissing(err) {
+		return fmt.Errorf("удаление таблицы %s: %w", table, err)
+	}
+	return nil
+}
+
+// LoadedRule - загруженное правило метки группы: id cgroup, с которым оно сверяется, и метка, которую оно ставит.
+type LoadedRule struct {
+	ID   uint64
+	Mark uint32
+}
+
+// Loaded читает правила меток таблицы по имени группы из комментария правила; таблицы нет - пустая карта.
+func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, error) {
 	t := &nftables.Table{Family: nftables.TableFamilyINet, Name: table}
 	rules, err := c.GetRules(t, &nftables.Chain{Name: chainName, Table: t})
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOENT) {
+	if err != nil && !isMissing(err) {
 		return nil, fmt.Errorf("правила таблицы %s: %w", table, err)
 	}
-	return compare(LoadedIDs(rules), groups, func(p string) (uint64, error) { return CgroupID(root, p) })
+	return loadedRules(rules), nil
+}
+
+func isMissing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT)
+}
+
+// Check сверяет загруженные правила таблицы с текущими slice групп.
+func Check(c *nftables.Conn, table, root string, groups []Group) ([]Status, error) {
+	loaded, err := Loaded(c, table)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]uint64, len(loaded))
+	for name, r := range loaded {
+		ids[name] = r.ID
+	}
+	return compare(ids, groups, func(p string) (uint64, error) { return CgroupID(root, p) })
 }
 
 // LoadedIDs - id cgroup из загруженных правил меток по имени группы.
 func LoadedIDs(rules []*nftables.Rule) map[string]uint64 {
-	ids := make(map[string]uint64, len(rules))
+	loaded := loadedRules(rules)
+	ids := make(map[string]uint64, len(loaded))
+	for name, r := range loaded {
+		ids[name] = r.ID
+	}
+	return ids
+}
+
+func loadedRules(rules []*nftables.Rule) map[string]LoadedRule {
+	out := make(map[string]LoadedRule, len(rules))
 	for _, r := range rules {
 		name, ok := userdata.GetString(r.UserData, userdata.TypeComment)
 		if !ok {
 			continue
 		}
-		// Выражение socket google/nftables при чтении из ядра теряет (v0.3.0), поэтому id - первое 8-байтовое сравнение правила.
+		var lr LoadedRule
+		var haveID bool
 		for _, e := range r.Exprs {
-			if cmp, ok := e.(*expr.Cmp); ok && cmp.Op == expr.CmpOpEq && len(cmp.Data) == 8 {
-				ids[name] = binaryutil.NativeEndian.Uint64(cmp.Data)
-				break
+			switch x := e.(type) {
+			case *expr.Cmp:
+				// Выражение socket google/nftables при чтении из ядра теряет (v0.3.0), поэтому id - первое 8-байтовое сравнение правила.
+				if !haveID && x.Op == expr.CmpOpEq && len(x.Data) == 8 {
+					lr.ID, haveID = binaryutil.NativeEndian.Uint64(x.Data), true
+				}
+			case *expr.Immediate:
+				if len(x.Data) == 4 {
+					lr.Mark = binaryutil.NativeEndian.Uint32(x.Data)
+				}
 			}
 		}
+		if haveID {
+			out[name] = lr
+		}
 	}
-	return ids
+	return out
 }
 
 func compare(loaded map[string]uint64, groups []Group, current func(string) (uint64, error)) ([]Status, error) {

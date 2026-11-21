@@ -19,8 +19,16 @@
 
 - `.cyborg/passport/` — Паспорт продукта «Зачем и для кого» — источник, из которого перенесены BRD и ADR корпуса
 - `docs/` — Корпус документации: BRD продукта, ADR, счётчики номеров; пути по ключам .docs_layout
-- `cmd/pa/` — команда утилиты; `cmd/pa-nftprobe/` — живая проверка правил nftables (root)
+- `cmd/pa/` — команда утилиты (`version`, `apply`); `cmd/pa-nftprobe/` — живая проверка правил nftables (root); `cmd/pa-applyprobe/` — `apply` с выходами из аргументов для пробы `docs/04-verification/probes/apply-check.sh` (root)
+- `internal/apply/` — `pa apply`: фазы приведения системы к конфигу и порядок без утечки (config.md, ADR-0001..0003)
+- `internal/config/` — разбор и проверка `/etc/per-app-routing/config.yaml`; формат — `docs/03-architecture/design/config.md`
+- `internal/state/` — выбор и хранение таблиц, меток и приоритетов групп (`/var/lib/per-app-routing`)
+- `internal/route/` — таблица группы по намерению и `ip rule` через netlink
+- `internal/nm/` — активное соединение NetworkManager и его устройство по D-Bus (только чтение)
+- `internal/userunit/` — юнит slice группы и менеджер systemd пользователя
 - `internal/nftmark/` — правило метки slice группы в nftables и его сверка со slice (ADR-0001, пп. 4, 11)
+- `internal/nftmasq/` — masquerade пакетов группы по метке (ADR-0001, п. 9)
+- `internal/netnstest/` — перезапуск теста в своём user+net namespace; `PA_REQUIRE_NETNS=1` превращает пропуск в падение
 
 ## Правила
 

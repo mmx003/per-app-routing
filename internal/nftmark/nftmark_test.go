@@ -107,3 +107,13 @@ func TestCompareFindsStaleRules(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadedRulesReadIDAndMark(t *testing.T) {
+	r := rule("vpn", 0x2ab9)
+	r.Exprs = r.Exprs[1:] // так правило приходит из ядра через GetRules
+	r.Exprs[len(r.Exprs)-2] = &expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint32(0x1001)}
+	got := loadedRules([]*nftables.Rule{r, rule("other", 5), {Exprs: MarkExprs(4, 33, 1)}})
+	if len(got) != 2 || got["vpn"] != (LoadedRule{ID: 0x2ab9, Mark: 0x1001}) || got["other"] != (LoadedRule{ID: 5, Mark: 0x64}) {
+		t.Errorf("loadedRules = %v, want vpn={0x2ab9 0x1001} other={5 0x64} без правила без комментария", got)
+	}
+}
