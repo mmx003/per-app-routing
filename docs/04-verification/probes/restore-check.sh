@@ -70,7 +70,7 @@ cnt() { C=$(O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{
 val() { echo "$C" | tr ' ' '\n' | grep "^$1=" | cut -d= -f2; }
 png() { local out; out=$("$@" 2>&1); [ $? = 0 ] && echo "ответ есть" || echo "нет ответа: $(echo "$out" | grep -m1 -i -E 'unreach|prohibit|filtered|denied|loss' | sed 's/^ *//')"; }
 grp() { mkdir -p "$SYS/probe-test" && sh -c 'echo $$ > "$0/cgroup.procs"; shift; exec "$@"' "$SYS/probe-test" x nsenter --net=/run/netns/patest "$@"; }
-PA() { T "$AP" -config "$CFG" -state "$ST" -run "$D/run" -dispatcher "$D/dispatcher.d" -exits "$EX" -exe "$WR" "$@"; }
+PA() { T "$AP" -config "$CFG" -state "$ST" -run "$D/run" -system "$SD" -dispatcher "$D/dispatcher.d" -exits "$EX" -exe "$WR" "$@"; }
 apply() { PA apply; local c=$?; echo "  код apply: $c"; return $c; }
 hooks_state() { for f in "$SD/user@$TUID.service.d/90-per-app-routing.conf" "$SD/per-app-routing-restore.service" "$SD/per-app-routing-restore.timer" "$D/dispatcher.d/90-per-app-routing"; do [ -e "$f" ] && echo -n 1 || echo -n 0; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1 | head -1)"; }
 slice_active() { [ "$(asu systemctl --user is-active probe.slice 2>&1 | head -1)" = active ]; }
@@ -79,7 +79,7 @@ via_vpn() { grp ping -c1 -W1 203.0.113.1 >/dev/null 2>&1; }
 route_rows() { T ip route show table "$1" | wc -l; }
 
 # wrapper лежит на файловой системе без noexec (в /run Trust его отклонит): внутри netns patest, с путями пробы; его путь - "бинарник" хуков
-printf '#!/bin/sh\nexec nsenter --net=/run/netns/patest %s -config %s -state %s -run %s -dispatcher %s -exits %s -exe %s "$@"\n' "$AP" "$CFG" "$ST" "$D/run" "$D/dispatcher.d" "$EX" "$WR" > "$WR"; chmod 755 "$WR"
+printf '#!/bin/sh\nexec nsenter --net=/run/netns/patest %s -config %s -state %s -run %s -system %s -dispatcher %s -exits %s -exe %s "$@"\n' "$AP" "$CFG" "$ST" "$D/run" "$SD" "$D/dispatcher.d" "$EX" "$WR" > "$WR"; chmod 755 "$WR"
 mkdir -p "$D/dispatcher.d"; chmod 755 "$D/dispatcher.d"
 printf 'groups:\n  probe:\n    user: %s\n    exit: Probe\n' "$TU" > "$CFG"; chmod 600 "$CFG"
 printf 'Probe=vpn\n' > "$EX"

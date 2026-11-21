@@ -64,27 +64,32 @@ func TestRunRejectsMissingExitsAndUnknownCommand(t *testing.T) {
 // Без одного из флагов путей проба не стартует: умолчаний на рабочие пути хоста нет.
 func TestParseRequiresEveryPathFlag(t *testing.T) {
 	d := t.TempDir()
-	all := map[string]string{"-config": filepath.Join(d, "c.yaml"), "-state": d, "-run": d, "-dispatcher": d, "-exits": filepath.Join(d, "exits")}
-	build := func(skip string) []string {
+	all := map[string]string{"-config": filepath.Join(d, "c.yaml"), "-state": d, "-run": d, "-system": d, "-dispatcher": d, "-exits": filepath.Join(d, "exits")}
+	// Флаги идут до подкоманды: после позиционного аргумента пакет flag их не разбирает. skip - флаг опущен, empty - задан пустым.
+	build := func(skip, empty string) []string {
 		var a []string
 		for k, v := range all {
-			if k != skip {
+			switch k {
+			case skip:
+			case empty:
+				a = append(a, k, "")
+			default:
 				a = append(a, k, v)
 			}
 		}
 		return append(a, "apply")
 	}
-	o, ok := parse(build(""))
-	if !ok || o.paths.Config != all["-config"] || o.paths.StateDir != d || o.paths.RunDir != d || o.paths.DispatcherDir != d || o.cmd != "apply" {
+	o, ok := parse(build("", ""))
+	if !ok || o.paths.Config != all["-config"] || o.paths.StateDir != d || o.paths.RunDir != d || o.paths.SystemDir != d || o.paths.DispatcherDir != d || o.cmd != "apply" {
 		t.Fatalf("полный набор флагов не принят: ok=%v %+v", ok, o.paths)
 	}
-	for skip := range all {
-		if _, ok := parse(build(skip)); ok {
-			t.Errorf("без %s проба стартует", skip)
+	for flagName := range all {
+		if _, ok := parse(build(flagName, "")); ok {
+			t.Errorf("без %s проба стартует", flagName)
 		}
-	}
-	if _, ok := parse(append(build("-state"), "-state", "")); ok {
-		t.Error("пустой -state принят")
+		if _, ok := parse(build("", flagName)); ok {
+			t.Errorf("пустой %s принят", flagName)
+		}
 	}
 }
 

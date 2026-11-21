@@ -17,7 +17,7 @@ import (
 	"per-app-routing/internal/userunit"
 )
 
-const usage = "использование: pa-applyprobe -config Ф -state К -run К -dispatcher К -exits Ф [-system К] [-exe П] [-nosystem] apply | restore [--uid N | --trigger ДЕЙСТВИЕ]"
+const usage = "использование: pa-applyprobe -config Ф -state К -run К -system К -dispatcher К -exits Ф [-exe П] [-nosystem] apply | restore [--uid N | --trigger ДЕЙСТВИЕ]"
 
 // fileExits - выходы из файла строк <соединение>=<интерфейс>, читается при каждом вопросе: правкой файла проба опускает и поднимает выход; соединение без интерфейса и отсутствующее в файле не активны.
 type fileExits string
@@ -79,18 +79,18 @@ type options struct {
 	cmdArg []string
 }
 
-// parse: пути -config, -state, -run, -dispatcher без умолчаний, иначе пропущенный флаг направил бы пробу (root) на рабочие пути хоста.
+// parse: у -config, -state, -run, -system, -dispatcher нет умолчаний и пустое значение отклоняется: иначе пропущенный флаг направил бы пробу (root) на рабочие пути хоста.
 func parse(args []string) (options, bool) {
 	p := apply.DefaultPaths()
 	p.Config, p.StateDir, p.RunDir, p.DispatcherDir = "", "", "", ""
-	p.SystemDir = "/run/systemd/system"
+	p.SystemDir = ""
 	var o options
 	fs := flag.NewFlagSet("pa-applyprobe", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&p.Config, "config", "", "")
 	fs.StringVar(&p.StateDir, "state", "", "")
 	fs.StringVar(&p.RunDir, "run", "", "")
-	fs.StringVar(&p.SystemDir, "system", p.SystemDir, "")
+	fs.StringVar(&p.SystemDir, "system", "", "")
 	fs.StringVar(&p.DispatcherDir, "dispatcher", "", "")
 	fs.StringVar(&o.exe, "exe", "", "")
 	fs.StringVar(&o.exits, "exits", "", "")
