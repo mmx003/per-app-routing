@@ -1,6 +1,8 @@
 package nm
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
@@ -125,5 +127,67 @@ func TestResolveWireGuardExitCarriesListenPort(t *testing.T) {
 	}
 	if e := got["wired"]; !e.Active || e.Iface != "ens18" || e.ListenPort != 0 {
 		t.Errorf("wired = %+v, want ens18 без порта", e)
+	}
+}
+
+func TestParseWireGuardReadsListenPort(t *testing.T) {
+	cases := []struct {
+		name  string
+		props map[string]dbus.Variant
+		want  uint16
+	}{
+		{"uint16", map[string]dbus.Variant{"ListenPort": v(uint16(58575))}, 58575},
+		{"нет свойства", map[string]dbus.Variant{"PublicKey": v([]byte{1})}, 0},
+		{"другой тип", map[string]dbus.Variant{"ListenPort": v(uint32(58575))}, 0},
+		{"нулевой порт", map[string]dbus.Variant{"ListenPort": v(uint16(0))}, 0},
+		{"пусто", nil, 0},
+	}
+	for _, tc := range cases {
+		if got := parseWireGuard(tc.props); got != tc.want {
+			t.Errorf("%s: порт %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// busFake - ответы GetAll NetworkManager: активный pa-vpn на wg0 (тип 29, ListenPort по интерфейсу WireGuard) и Ethernet.
+func busFake(wgErr error) getAllFunc {
+	props := map[string]map[string]dbus.Variant{
+		string(managerObj): {
+			"ActiveConnections": v([]dbus.ObjectPath{op("ActiveConnection/1")}),
+			"AllDevices":        v([]dbus.ObjectPath{op("Devices/2"), op("Devices/3")}),
+		},
+		string(op("ActiveConnection/1")): {
+			"Id": v("pa-vpn"), "State": v(uint32(2)), "Vpn": v(false),
+			"Devices": v([]dbus.ObjectPath{op("Devices/3")}), "Ip4Config": v(op("IP4Config/7")), "Ip6Config": v(noObject),
+		},
+		string(op("Devices/2")): {"Interface": v("ens18"), "IpInterface": v("ens18"), "Ip4Config": v(op("IP4Config/2")), "DeviceType": v(uint32(1))},
+		string(op("Devices/3")): {"Interface": v("wg0"), "IpInterface": v("wg0"), "Ip4Config": v(op("IP4Config/7")), "DeviceType": v(uint32(typeWG))},
+	}
+	return func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
+		if iface == ifWG {
+			if wgErr != nil {
+				return nil, wgErr
+			}
+			return map[string]dbus.Variant{"ListenPort": v(uint16(58575))}, nil
+		}
+		return props[string(path)], nil
+	}
+}
+
+func TestReadResolvesWireGuardExitWithListenPortFromBus(t *testing.T) {
+	acs, devs, err := read(busFake(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := resolve([]string{"pa-vpn"}, acs, devs)
+	if e := got["pa-vpn"]; !e.Active || e.Iface != "wg0" || e.ListenPort != 58575 {
+		t.Fatalf("pa-vpn = %+v, want wg0 с портом 58575 из ответа шины", e)
+	}
+}
+
+func TestReadFailsWhenWireGuardPropertiesUnreadable(t *testing.T) {
+	_, _, err := read(busFake(errors.New("нет интерфейса")))
+	if err == nil || !strings.Contains(err.Error(), "WireGuard") {
+		t.Fatalf("err = %v, want отказ чтения свойств WireGuard: порт 0 выпустил бы группу в петлю", err)
 	}
 }

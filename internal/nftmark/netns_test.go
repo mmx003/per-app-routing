@@ -142,8 +142,10 @@ func TestUnderlayKernelRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rules) != 3 || UnderlayPorts(rules[:2]) == nil {
-		t.Fatalf("правил %d, want исключения первыми, затем метка", len(rules))
+	// meta mark set нетерминален: исключение после метки ничего не исключает, поэтому порядок - исключения, затем метка.
+	if len(rules) != 3 || !slices.Equal(UnderlayPorts(rules[:2]), []uint16{51820, 58575}) ||
+		UnderlayPorts(rules[2:]) != nil || len(LoadedIDs(rules[2:])) != 1 || len(LoadedIDs(rules[:2])) != 0 {
+		t.Fatalf("правил %d, want два исключения underlay первыми, затем метка группы", len(rules))
 	}
 	if err := Apply(c, "pa", CgroupRoot, groups, nil); err != nil {
 		t.Fatal(err)

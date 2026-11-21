@@ -72,6 +72,12 @@ func parseDevice(path dbus.ObjectPath, p map[string]dbus.Variant) device {
 	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface"), Type: t}
 }
 
+// parseWireGuard - ListenPort устройства WireGuard (D-Bus тип q - uint16); свойства нет или тип другой - 0, исключения underlay не будет.
+func parseWireGuard(p map[string]dbus.Variant) uint16 {
+	port, _ := p["ListenPort"].Value().(uint16)
+	return port
+}
+
 func (d device) name() string {
 	if d.IPIface != "" {
 		return d.IPIface
@@ -138,21 +144,32 @@ func (Live) Resolve(ctx context.Context, names []string) (map[string]Exit, error
 		return nil, fmt.Errorf("системная шина: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-	getAll := func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
+	acs, devs, err := read(func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
 		var props map[string]dbus.Variant
 		err := conn.Object(dest, path).CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
 		return props, err
+	})
+	if err != nil {
+		return nil, err
 	}
+	return resolve(names, acs, devs), nil
+}
+
+// getAllFunc - Properties.GetAll интерфейса объекта NetworkManager; шов, через который read читает шину.
+type getAllFunc func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error)
+
+// read собирает активные соединения и устройства NetworkManager; любой отказ чтения - ошибка целиком.
+func read(getAll getAllFunc) ([]activeConn, []device, error) {
 	mgr, err := getAll(managerObj, ifManager)
 	if err != nil {
-		return nil, fmt.Errorf("NetworkManager: %w", err)
+		return nil, nil, fmt.Errorf("NetworkManager: %w", err)
 	}
 	var acs []activeConn
 	paths, _ := mgr["ActiveConnections"].Value().([]dbus.ObjectPath)
 	for _, p := range paths {
 		props, err := getAll(p, ifActive)
 		if err != nil {
-			return nil, fmt.Errorf("соединение %s: %w", p, err)
+			return nil, nil, fmt.Errorf("соединение %s: %w", p, err)
 		}
 		acs = append(acs, parseActive(props))
 	}
@@ -161,17 +178,17 @@ func (Live) Resolve(ctx context.Context, names []string) (map[string]Exit, error
 	for _, p := range devPaths {
 		props, err := getAll(p, ifDevice)
 		if err != nil {
-			return nil, fmt.Errorf("устройство %s: %w", p, err)
+			return nil, nil, fmt.Errorf("устройство %s: %w", p, err)
 		}
 		d := parseDevice(p, props)
 		if d.Type == typeWG {
 			wg, err := getAll(p, ifWG)
 			if err != nil {
-				return nil, fmt.Errorf("устройство WireGuard %s: %w", p, err)
+				return nil, nil, fmt.Errorf("устройство WireGuard %s: %w", p, err)
 			}
-			d.Port, _ = wg["ListenPort"].Value().(uint16)
+			d.Port = parseWireGuard(wg)
 		}
 		devs = append(devs, d)
 	}
-	return resolve(names, acs, devs), nil
+	return acs, devs, nil
 }
