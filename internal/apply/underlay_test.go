@@ -2,10 +2,14 @@ package apply
 
 import (
 	"errors"
+	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
+	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nm"
+	"per-app-routing/internal/wgdev"
 )
 
 func TestApplyExcludesWireGuardUnderlayBeforeSliceStarts(t *testing.T) {
@@ -32,7 +36,7 @@ func TestRestoreFollowsNewListenPortAndExitDown(t *testing.T) {
 	}
 	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 40001}
 	mustRestore(t, e, nil, 0)
-	if !slices.Equal(e.f.underlay, []uint16{40001}) {
+	if !slices.Equal(ports(e.f.underlay), []uint16{40001}) {
 		t.Fatalf("после смены порта: %v, want [40001]; журнал %v", e.f.underlay, e.f.log)
 	}
 	e.f.exits["Office"] = nm.Exit{}
@@ -96,5 +100,37 @@ func TestRestoreSkipsExitRoutesWhenUnderlayNotLoaded(t *testing.T) {
 	e.restore(nil)
 	if i := e.f.idx("RouteAdd"); i >= 0 {
 		t.Fatalf("маршрут через выход добавлен без исключения underlay: %v", e.f.log)
+	}
+}
+
+// Исключение пропускает только поток туннеля к его peer: с освободившегося порта к другому адресу пакет процесса группы идёт под метку.
+func TestUnderlayNarrowedToEveryPeerOfTunnel(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	a, b := netip.MustParseAddrPort("[2001:db8::7]:4500"), netip.MustParseAddrPort("192.0.2.7:51820")
+	e.f.wg = map[string]wgdev.Device{"vpn": {Port: 58575, Peers: []netip.AddrPort{a, b}}}
+	mustCode(t, e, 0)
+	want := []nftmark.Underlay{{Port: 58575, Peer: b}, {Port: 58575, Peer: a}}
+	if !slices.Equal(e.f.underlay, want) {
+		t.Fatalf("исключения %v, want %v (порт из ядра, по одному на peer)", e.f.underlay, want)
+	}
+	e.f.wg["vpn"] = wgdev.Device{Port: 58575, Peers: []netip.AddrPort{b}}
+	mustRestore(t, e, nil, 0)
+	if want := want[:1]; !slices.Equal(e.f.underlay, want) {
+		t.Fatalf("peer сменился: исключения %v, want %v", e.f.underlay, want)
+	}
+}
+
+// Без адресов peer исключение ставить не на что: маршрута через выход нет, strict держит группу закрытой.
+func TestExitRouteSkippedWhenPeersUnreadable(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.wgErr = errors.New("семейство wireguard: нет")
+	e.run()
+	if i := e.f.idx("RouteAdd table=1000 0.0.0.0/0"); i >= 0 || len(e.f.underlay) != 0 {
+		t.Fatalf("маршрут через выход без адресов peer: исключения %v, журнал %v", e.f.underlay, e.f.log)
+	}
+	if !strings.Contains(e.stderr.String(), "адреса peer WireGuard") {
+		t.Fatalf("причина не названа: %q", e.stderr.String())
 	}
 }

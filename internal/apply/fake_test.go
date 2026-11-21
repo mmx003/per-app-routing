@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"per-app-routing/internal/route"
 	"per-app-routing/internal/state"
 	"per-app-routing/internal/userunit"
+	"per-app-routing/internal/wgdev"
 )
 
 const (
@@ -46,7 +48,9 @@ type fake struct {
 	ids      map[string]uint64
 	nextID   uint64
 	marks    map[string]nftmark.LoadedRule
-	underlay []uint16
+	underlay []nftmark.Underlay
+	wg       map[string]wgdev.Device // устройство WireGuard по имени; нет - порт выхода и fakePeer
+	wgErr    error
 	masq     []nftmasq.Entry
 	users    map[string]config.User
 	flags    map[string]bool // открытые флаги групп: uid/группа
@@ -232,6 +236,32 @@ func (f *fake) RouteDel(r netlink.Route) error {
 	return nil
 }
 
+var fakePeer = netip.MustParseAddrPort("198.51.100.1:51820")
+
+// ports - порты исключений для журнала: тесты порядка смотрят на порт, адрес peer у всех fakePeer.
+func ports(us []nftmark.Underlay) []uint16 {
+	out := make([]uint16, len(us))
+	for i, u := range us {
+		out[i] = u.Port
+	}
+	return out
+}
+
+func (f *fake) WireGuard(iface string) (wgdev.Device, error) {
+	if f.wgErr != nil {
+		return wgdev.Device{}, f.wgErr
+	}
+	if d, ok := f.wg[iface]; ok {
+		return d, nil
+	}
+	for _, e := range f.exits {
+		if e.Active && e.Iface == iface && e.ListenPort != 0 {
+			return wgdev.Device{Port: e.ListenPort, Peers: []netip.AddrPort{fakePeer}}, nil
+		}
+	}
+	return wgdev.Device{}, fmt.Errorf("%s: не WireGuard", iface)
+}
+
 func (f *fake) LinkIndex(name string) (int, error) {
 	if i, ok := f.links[name]; ok {
 		return i, nil
@@ -246,7 +276,7 @@ func (f *fake) CgroupID(path string) (uint64, error) {
 	return 0, fmt.Errorf("cgroup %s: нет", path)
 }
 
-func (f *fake) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
+func (f *fake) Marks() (map[string]nftmark.LoadedRule, []nftmark.Underlay, error) {
 	out := map[string]nftmark.LoadedRule{}
 	for k, v := range f.marks {
 		out[k] = v
@@ -254,7 +284,7 @@ func (f *fake) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
 	return out, slices.Clone(f.underlay), nil
 }
 
-func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error {
+func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []nftmark.Underlay) error {
 	if err := f.fail["SetMarks"]; err != nil {
 		return err
 	}
@@ -278,7 +308,7 @@ func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay
 	if len(groups) > 0 || len(guards) > 0 {
 		f.underlay = slices.Clone(underlay)
 		if len(underlay) > 0 {
-			under = fmt.Sprintf(" underlay=%v", underlay)
+			under = fmt.Sprintf(" underlay=%v", ports(underlay))
 		}
 	}
 	if len(gnames) > 0 {
@@ -565,6 +595,7 @@ func (e *env) deps() Deps {
 		LookupUID: func(uid uint32) (config.User, error) { return e.lookupUID(uid) },
 		Exits:     e.f,
 		Net:       e.f,
+		WireGuard: e.f.WireGuard,
 		NFT:       e.f,
 		Managers:  e.f,
 		Units:     e.f,

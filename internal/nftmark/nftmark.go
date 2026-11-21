@@ -2,9 +2,11 @@
 package nftmark
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/userdata"
+	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/nfttable"
 )
@@ -76,18 +79,45 @@ func MarkExprs(level uint32, id uint64, mark uint32) []expr.Any {
 	}
 }
 
-// UnderlayPrefix - начало комментария правила исключения underlay: "underlay:<порт>".
+// UnderlayPrefix - начало комментария правила исключения underlay: "underlay:<порт>><адрес peer>".
 const UnderlayPrefix = "underlay:"
 
 const ipprotoUDP = 17
 
-// UnderlayExprs - "meta l4proto udp udp sport <port> counter return": внешний пакет WireGuard несёт сокет процесса группы, без исключения метка вернула бы его в туннель.
-func UnderlayExprs(port uint16) []expr.Any {
+// Underlay - внешний поток туннеля WireGuard: порт устройства и адрес peer.
+type Underlay struct {
+	Port uint16
+	Peer netip.AddrPort
+}
+
+func (u Underlay) String() string { return fmt.Sprintf("udp sport %d -> %s", u.Port, u.Peer) }
+
+// Compare упорядочивает исключения по порту, затем по адресу peer.
+func (u Underlay) Compare(v Underlay) int {
+	if c := cmp.Compare(u.Port, v.Port); c != 0 {
+		return c
+	}
+	return u.Peer.Compare(v.Peer)
+}
+
+// UnderlayExprs - "meta l4proto udp ip daddr <peer> udp sport <port> udp dport <порт peer> counter return": внешний пакет WireGuard несёт сокет процесса группы, без исключения метка вернула бы его в туннель; адрес peer сужает исключение до потока самого туннеля.
+func UnderlayExprs(u Underlay) []expr.Any {
+	proto, off, n := byte(unix.NFPROTO_IPV4), uint32(16), uint32(4)
+	if !u.Peer.Addr().Is4() {
+		proto, off, n = unix.NFPROTO_IPV6, 24, 16
+	}
+	addr := u.Peer.Addr().AsSlice()
 	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{ipprotoUDP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: off, Len: n},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: addr},
 		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(u.Port)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(u.Peer.Port())},
 		&expr.Counter{},
 		&expr.Verdict{Kind: expr.VerdictReturn},
 	}
@@ -167,12 +197,12 @@ func guardRule(root string, g Guard) (*nftables.Rule, error) {
 }
 
 // Apply атомарно заменяет содержимое таблицы inet <table>: исключения underlay (до меток), правила меток групп и правила-стражи.
-func Apply(c *nftables.Conn, table, root string, groups []Group, underlay []uint16, guards ...Guard) error {
+func Apply(c *nftables.Conn, table, root string, groups []Group, underlay []Underlay, guards ...Guard) error {
 	rules := make([]*nftables.Rule, 0, len(underlay)+len(groups)+len(guards))
-	for _, p := range underlay {
+	for _, u := range underlay {
 		rules = append(rules, &nftables.Rule{
-			Exprs:    UnderlayExprs(p),
-			UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d", UnderlayPrefix, p)),
+			Exprs:    UnderlayExprs(u),
+			UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d>%s", UnderlayPrefix, u.Port, u.Peer)),
 		})
 	}
 	for _, g := range groups {
@@ -217,32 +247,61 @@ type LoadedRule struct {
 	Mark uint32
 }
 
-// Loaded читает правила меток таблицы по имени группы из комментария правила и порты исключений underlay; таблицы нет - пусто.
-func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, []uint16, error) {
+// Loaded читает правила меток таблицы по имени группы из комментария правила и исключения underlay; таблицы нет - пусто.
+func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, []Underlay, error) {
 	rules, err := nfttable.Rules(c, table, chainName)
 	if err != nil {
 		return nil, nil, err
 	}
-	return loadedRules(rules), UnderlayPorts(rules), nil
+	return loadedRules(rules), Underlays(rules), nil
 }
 
-// UnderlayPorts - порты загруженных исключений underlay по возрастанию.
-func UnderlayPorts(rules []*nftables.Rule) []uint16 {
-	var out []uint16
+// Underlays - исключения underlay загруженных правил по выражениям, а не по комментарию; правило, из которого порт и адрес не читаются, пропускается.
+func Underlays(rules []*nftables.Rule) []Underlay {
+	var out []Underlay
 	for _, r := range rules {
 		name, ok := userdata.GetString(r.UserData, userdata.TypeComment)
 		if !ok || !strings.HasPrefix(name, UnderlayPrefix) {
 			continue
 		}
-		for _, e := range r.Exprs {
-			if x, ok := e.(*expr.Cmp); ok && x.Op == expr.CmpOpEq && len(x.Data) == 2 {
-				out = append(out, binaryutil.BigEndian.Uint16(x.Data))
-				break
-			}
+		if u, ok := parseUnderlay(r.Exprs); ok {
+			out = append(out, u)
 		}
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, Underlay.Compare)
 	return out
+}
+
+func parseUnderlay(exprs []expr.Any) (Underlay, bool) {
+	var (
+		last             *expr.Payload
+		addr             netip.Addr
+		sport, dport     uint16
+		hasSport, hasDst bool
+	)
+	for _, e := range exprs {
+		switch x := e.(type) {
+		case *expr.Payload:
+			last = x
+		case *expr.Cmp:
+			if last == nil || x.Op != expr.CmpOpEq {
+				continue
+			}
+			switch {
+			case last.Base == expr.PayloadBaseNetworkHeader:
+				addr, _ = netip.AddrFromSlice(x.Data)
+			case last.Base == expr.PayloadBaseTransportHeader && last.Offset == 0 && len(x.Data) == 2:
+				sport, hasSport = binaryutil.BigEndian.Uint16(x.Data), true
+			case last.Base == expr.PayloadBaseTransportHeader && last.Offset == 2 && len(x.Data) == 2:
+				dport, hasDst = binaryutil.BigEndian.Uint16(x.Data), true
+			}
+			last = nil
+		}
+	}
+	if !addr.IsValid() || !hasSport || !hasDst {
+		return Underlay{}, false
+	}
+	return Underlay{Port: sport, Peer: netip.AddrPortFrom(addr, dport)}, true
 }
 
 // Check сверяет загруженные правила таблицы с текущими slice групп.

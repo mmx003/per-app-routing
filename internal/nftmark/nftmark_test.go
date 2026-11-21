@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,34 +183,52 @@ func TestLoadedIDsReadsGuardUnderItsComment(t *testing.T) {
 	}
 }
 
-func TestUnderlayExprsMatchUDPSourcePortAndReturn(t *testing.T) {
-	e := UnderlayExprs(51820)
-	m, ok := e[0].(*expr.Meta)
-	if !ok || m.Key != expr.MetaKeyL4PROTO {
-		t.Fatalf("expr[0] = %#v, want meta l4proto", e[0])
-	}
-	if c := e[1].(*expr.Cmp); c.Op != expr.CmpOpEq || len(c.Data) != 1 || c.Data[0] != 17 {
-		t.Errorf("l4proto = %#v, want udp", c)
-	}
-	p := e[2].(*expr.Payload)
-	if p.Base != expr.PayloadBaseTransportHeader || p.Offset != 0 || p.Len != 2 {
-		t.Errorf("payload = %#v, want th 0 2 (sport)", p)
-	}
-	if c := e[3].(*expr.Cmp); binaryutil.BigEndian.Uint16(c.Data) != 51820 {
-		t.Errorf("порт = %d, want 51820 в сетевом порядке", binaryutil.BigEndian.Uint16(c.Data))
-	}
-	if v := e[len(e)-1].(*expr.Verdict); v.Kind != expr.VerdictReturn {
-		t.Errorf("вердикт = %v, want return", v.Kind)
+func TestUnderlayExprsMatchTunnelFlowOnly(t *testing.T) {
+	for _, tc := range []struct {
+		peer      string
+		proto     byte
+		off, alen uint32
+	}{
+		{"192.168.1.78:51820", 2, 16, 4},
+		{"[2001:db8::7]:4500", 10, 24, 16},
+	} {
+		u := Underlay{Port: 58575, Peer: netip.MustParseAddrPort(tc.peer)}
+		e := UnderlayExprs(u)
+		if m, ok := e[0].(*expr.Meta); !ok || m.Key != expr.MetaKeyNFPROTO || e[1].(*expr.Cmp).Data[0] != tc.proto {
+			t.Errorf("%s: семейство %#v %#v, want nfproto %d", tc.peer, e[0], e[1], tc.proto)
+		}
+		if m, ok := e[2].(*expr.Meta); !ok || m.Key != expr.MetaKeyL4PROTO || e[3].(*expr.Cmp).Data[0] != 17 {
+			t.Errorf("%s: протокол %#v %#v, want udp", tc.peer, e[2], e[3])
+		}
+		if p := e[4].(*expr.Payload); p.Base != expr.PayloadBaseNetworkHeader || p.Offset != tc.off || p.Len != tc.alen ||
+			!slices.Equal(e[5].(*expr.Cmp).Data, u.Peer.Addr().AsSlice()) {
+			t.Errorf("%s: адрес назначения %#v %#v", tc.peer, p, e[5])
+		}
+		if p := e[6].(*expr.Payload); p.Base != expr.PayloadBaseTransportHeader || p.Offset != 0 || binaryutil.BigEndian.Uint16(e[7].(*expr.Cmp).Data) != 58575 {
+			t.Errorf("%s: sport %#v %#v, want 58575", tc.peer, p, e[7])
+		}
+		if p := e[8].(*expr.Payload); p.Base != expr.PayloadBaseTransportHeader || p.Offset != 2 || binaryutil.BigEndian.Uint16(e[9].(*expr.Cmp).Data) != u.Peer.Port() {
+			t.Errorf("%s: dport %#v %#v, want %d", tc.peer, p, e[9], u.Peer.Port())
+		}
+		if v := e[len(e)-1].(*expr.Verdict); v.Kind != expr.VerdictReturn {
+			t.Errorf("%s: вердикт %v, want return", tc.peer, v.Kind)
+		}
+		if got, ok := parseUnderlay(e); !ok || got != u {
+			t.Errorf("%s: обратно %v %v, want %v", tc.peer, got, ok, u)
+		}
 	}
 }
 
-func TestUnderlayPortsOnlyFromUnderlayRules(t *testing.T) {
-	under := func(p uint16) *nftables.Rule {
-		return &nftables.Rule{Exprs: UnderlayExprs(p), UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d", UnderlayPrefix, p))}
+func TestUnderlaysOnlyFromWholeUnderlayRules(t *testing.T) {
+	under := func(u Underlay, exprs []expr.Any) *nftables.Rule {
+		return &nftables.Rule{Exprs: exprs, UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d>%s", UnderlayPrefix, u.Port, u.Peer))}
 	}
-	rules := []*nftables.Rule{under(58575), rule("vpn", 11), under(51820)}
-	if got := UnderlayPorts(rules); !slices.Equal(got, []uint16{51820, 58575}) {
-		t.Errorf("UnderlayPorts = %v, want [51820 58575]", got)
+	a := Underlay{Port: 58575, Peer: netip.MustParseAddrPort("192.168.1.78:51820")}
+	b := Underlay{Port: 51820, Peer: netip.MustParseAddrPort("[2001:db8::7]:4500")}
+	c := Underlay{Port: 40000, Peer: netip.MustParseAddrPort("10.0.0.1:1")}
+	rules := []*nftables.Rule{under(a, UnderlayExprs(a)), rule("vpn", 11), under(b, UnderlayExprs(b)), under(c, UnderlayExprs(c)[:8])}
+	if got := Underlays(rules); !slices.Equal(got, []Underlay{b, a}) {
+		t.Errorf("Underlays = %v, want [%v %v] без правила без dport", got, b, a)
 	}
 	if got := LoadedIDs(rules); len(got) != 1 || got["vpn"] != 11 {
 		t.Errorf("LoadedIDs = %v, want только vpn", got)

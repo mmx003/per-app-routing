@@ -1,11 +1,14 @@
 package nftmark
 
 import (
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 
 	"per-app-routing/internal/netnstest"
 	"per-app-routing/internal/nfttable"
@@ -116,41 +119,73 @@ func TestGuardKernelRoundTrip(t *testing.T) {
 	}
 }
 
-// TestUnderlayKernelRoundTrip: ядро принимает исключение underlay перед правилом метки, порт читается обратно, правило метки группы не путается с ним.
+// TestUnderlayKernelRoundTrip: ядро принимает исключения underlay перед правилом метки, они читаются обратно, и исключение ловит только поток самого туннеля: с порта туннеля к другому адресу пакет идёт под правило метки.
 func TestUnderlayKernelRoundTrip(t *testing.T) {
 	if !netnstest.Run(t, "TestUnderlayKernelRoundTrip") {
 		return
 	}
 	cg := netnstest.OwnCgroup(t)
+	netnstest.Dummy(t, "pa0", "192.0.2.1/24", "2001:db8::1/64")
 	c, err := nftables.New()
 	if err != nil {
 		t.Fatal(err)
 	}
+	a := Underlay{Port: 58575, Peer: netip.MustParseAddrPort("192.0.2.50:51820")}
+	b := Underlay{Port: 51820, Peer: netip.MustParseAddrPort("[2001:db8::50]:4500")}
 	groups := []Group{{Name: "grp", Path: cg, Mark: 0x64}}
-	if err := Apply(c, "pa", CgroupRoot, groups, []uint16{58575, 51820}); err != nil {
+	if err := Apply(c, "pa", CgroupRoot, groups, []Underlay{a, b}); err != nil {
 		t.Fatal(err)
 	}
-	got, ports, err := Loaded(c, "pa")
+	got, under, err := Loaded(c, "pa")
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _ := CgroupID(CgroupRoot, cg)
-	if len(got) != 1 || got["grp"] != (LoadedRule{ID: id, Mark: 0x64}) || !slices.Equal(ports, []uint16{51820, 58575}) {
-		t.Fatalf("Loaded = %v, порты %v, want grp и порты [51820 58575]", got, ports)
+	if len(got) != 1 || got["grp"] != (LoadedRule{ID: id, Mark: 0x64}) || !slices.Equal(under, []Underlay{b, a}) {
+		t.Fatalf("Loaded = %v, исключения %v, want grp и [%v %v]", got, under, b, a)
 	}
+	send(t, a.Port, a.Peer)
+	send(t, a.Port, netip.AddrPortFrom(a.Peer.Addr(), 9))
+	send(t, a.Port, netip.MustParseAddrPort("192.0.2.51:51820"))
 	rules, err := nfttable.Rules(c, "pa", chainName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// meta mark set нетерминален: исключение после метки ничего не исключает, поэтому порядок - исключения, затем метка.
-	if len(rules) != 3 || !slices.Equal(UnderlayPorts(rules[:2]), []uint16{51820, 58575}) ||
-		UnderlayPorts(rules[2:]) != nil || len(LoadedIDs(rules[2:])) != 1 || len(LoadedIDs(rules[:2])) != 0 {
+	if len(rules) != 3 || !slices.Equal(Underlays(rules[:2]), []Underlay{b, a}) || Underlays(rules[2:]) != nil || len(LoadedIDs(rules[2:])) != 1 {
 		t.Fatalf("правил %d, want два исключения underlay первыми, затем метка группы", len(rules))
+	}
+	if n := packets(rules[0]); n != 1 {
+		t.Errorf("исключение %v поймало %d пакетов, want 1 - только поток туннеля", a, n)
+	}
+	if n := packets(rules[2]); n != 2 {
+		t.Errorf("правило метки поймало %d пакетов, want 2 - с порта туннеля к другому порту и адресу", n)
 	}
 	if err := Apply(c, "pa", CgroupRoot, groups, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, ports, _ = Loaded(c, "pa"); len(ports) != 0 {
-		t.Fatalf("после Apply без исключений: порты %v, want нет", ports)
+	if _, under, _ = Loaded(c, "pa"); len(under) != 0 {
+		t.Fatalf("после Apply без исключений: %v, want нет", under)
 	}
+}
+
+func send(t *testing.T, sport uint16, to netip.AddrPort) {
+	t.Helper()
+	conn, err := net.DialUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), sport)), net.UDPAddrFromAddrPort(to))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func packets(r *nftables.Rule) uint64 {
+	for _, e := range r.Exprs {
+		if c, ok := e.(*expr.Counter); ok {
+			return c.Packets
+		}
+	}
+	return 0
 }

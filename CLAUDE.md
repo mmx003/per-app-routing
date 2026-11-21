@@ -29,6 +29,7 @@
 - `internal/nftmark/` — правило метки slice группы в nftables и его сверка со slice (ADR-0001, пп. 4, 11)
 - `internal/nfttable/` — чтение правил и снятие таблицы inet по имени, общие для nftmark и nftmasq
 - `internal/nftmasq/` — masquerade пакетов группы по метке (ADR-0001, п. 9)
+- `internal/wgdev/` — порт и адреса peer устройства WireGuard ядра по generic netlink (исключение underlay)
 - `internal/netnstest/` — перезапуск теста в своём user+net namespace; `PA_REQUIRE_NETNS=1` превращает пропуск в падение
 
 ## Правила

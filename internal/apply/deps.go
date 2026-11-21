@@ -20,6 +20,7 @@ import (
 	"per-app-routing/internal/route"
 	"per-app-routing/internal/state"
 	"per-app-routing/internal/userunit"
+	"per-app-routing/internal/wgdev"
 )
 
 // Таблицы nft утилиты: только эти два имени apply читает и меняет.
@@ -56,8 +57,8 @@ type Net interface {
 // NFT - nftables: правила меток и masquerade.
 type NFT interface {
 	CgroupID(path string) (uint64, error)
-	Marks() (map[string]nftmark.LoadedRule, []uint16, error)
-	SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error
+	Marks() (map[string]nftmark.LoadedRule, []nftmark.Underlay, error)
+	SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []nftmark.Underlay) error
 	Masq() ([]nftmasq.Entry, error)
 	SyncMasq(want []nftmasq.Entry) (bool, error)
 }
@@ -106,6 +107,7 @@ type Deps struct {
 	LookupUID config.LookupUID
 	Exits     Exits
 	Net       Net
+	WireGuard func(iface string) (wgdev.Device, error) // порт и адреса peer устройства WireGuard из ядра
 	NFT       NFT
 	Managers  UserManagers
 	Units     UnitFiles
@@ -152,6 +154,7 @@ func Live(exits Exits) Deps {
 		LookupUID: config.SystemLookupUID,
 		Exits:     exits,
 		Net:       route.Live{},
+		WireGuard: wgdev.Read,
 		NFT:       liveNFT{},
 		Managers:  liveManagers{runDir: "/run/user"},
 		Units:     liveUnits{},
@@ -202,7 +205,7 @@ func (liveNFT) CgroupID(path string) (uint64, error) {
 	return nftmark.CgroupID(nftmark.CgroupRoot, path)
 }
 
-func (liveNFT) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
+func (liveNFT) Marks() (map[string]nftmark.LoadedRule, []nftmark.Underlay, error) {
 	c, err := nftables.New()
 	if err != nil {
 		return nil, nil, err
@@ -210,7 +213,7 @@ func (liveNFT) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
 	return nftmark.Loaded(c, MarkTable)
 }
 
-func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error {
+func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []nftmark.Underlay) error {
 	c, err := nftables.New()
 	if err != nil {
 		return err

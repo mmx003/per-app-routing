@@ -28,7 +28,7 @@ type group struct {
 	path   string
 	link   int
 	iface  string
-	port   uint16 // UDP-порт туннеля выхода WireGuard; 0 - выход не WireGuard или не активен
+	under  []nftmark.Underlay // исключения underlay, без которых маршрут через выход WireGuard не добавляется
 	failed bool
 	active bool
 	stale  []netlink.Rule
@@ -56,7 +56,7 @@ type run struct {
 	snap     snapshot
 	foreign  *state.Occupied
 	managers map[uint32]managerSlot
-	underlay []uint16
+	underlay []nftmark.Underlay
 }
 
 // Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
@@ -361,12 +361,7 @@ func (r *run) groups(cfgs []config.Group) []*group {
 			exits = map[string]nm.Exit{}
 		}
 	}
-	for _, e := range exits {
-		if e.Active && e.ListenPort != 0 && !slices.Contains(r.underlay, e.ListenPort) {
-			r.underlay = append(r.underlay, e.ListenPort)
-		}
-	}
-	slices.Sort(r.underlay)
+	under, wgErr := r.wireGuard(exits)
 	out := make([]*group, 0, len(cfgs))
 	for _, c := range cfgs {
 		g := &group{cfg: c, path: r.d.SlicePath(c)}
@@ -377,8 +372,10 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		case e.Active:
 			if idx, err := r.d.Net.LinkIndex(e.Iface); err != nil {
 				r.warnf("группа %s: устройство выхода %q: %v", c.Name, e.Iface, err)
+			} else if err := wgErr[c.Exit]; err != nil {
+				r.warnf("группа %s: адреса peer WireGuard %q: %v: маршрут через выход не добавлен", c.Name, e.Iface, err)
 			} else {
-				g.link, g.iface, g.port = idx, e.Iface, e.ListenPort
+				g.link, g.iface, g.under = idx, e.Iface, under[c.Exit]
 			}
 		default:
 			r.info("группа %s: соединение %q не активно: в таблице группы нет default-маршрута", c.Name, c.Exit)
@@ -386,6 +383,30 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		out = append(out, g)
 	}
 	return out
+}
+
+// wireGuard читает из ядра порт и адреса peer активных выходов WireGuard: исключение underlay пропускает только поток самого туннеля, освободившийся порт процессу группы ничего не открывает.
+func (r *run) wireGuard(exits map[string]nm.Exit) (map[string][]nftmark.Underlay, map[string]error) {
+	under, errs := map[string][]nftmark.Underlay{}, map[string]error{}
+	for name, e := range exits {
+		if !e.Active || e.ListenPort == 0 {
+			continue
+		}
+		dev, err := r.d.WireGuard(e.Iface)
+		if err != nil {
+			errs[name] = err
+			continue
+		}
+		for _, p := range dev.Peers {
+			u := nftmark.Underlay{Port: dev.Port, Peer: p}
+			under[name] = append(under[name], u)
+			if !slices.Contains(r.underlay, u) {
+				r.underlay = append(r.underlay, u)
+			}
+		}
+	}
+	slices.SortFunc(r.underlay, nftmark.Underlay.Compare)
+	return under, errs
 }
 
 func (r *run) allocate(groups []*group, occ *state.Occupied, cur *state.State) {
@@ -699,24 +720,24 @@ func (r *run) wantMarks(groups []*group, loaded map[string]nftmark.LoadedRule, q
 	return want, ids
 }
 
-// underlayFirst ставит исключение нового порта до маршрутов выхода: default через туннель без него возвращает пакеты самого туннеля в туннель.
+// underlayFirst ставит исключение нового потока туннеля до маршрутов выхода: default через туннель без него возвращает пакеты самого туннеля в туннель.
 func (r *run) underlayFirst(groups []*group) {
 	var need []*group
 	for _, g := range groups {
-		if !g.failed && g.port != 0 {
+		if !g.failed && len(g.under) > 0 {
 			need = append(need, g)
 		}
 	}
 	if len(need) == 0 {
 		return
 	}
-	loaded, ports, err := r.d.NFT.Marks()
+	loaded, have, err := r.d.NFT.Marks()
 	if err != nil {
 		r.warnf("правила меток: чтение: %v", err)
-		r.failUnderlay(need, ports)
+		r.failUnderlay(need, have)
 		return
 	}
-	if !slices.ContainsFunc(need, func(g *group) bool { return !slices.Contains(ports, g.port) }) {
+	if !slices.ContainsFunc(need, func(g *group) bool { return !covered(g, have) }) {
 		return
 	}
 	// Страж стоит, пока slice открывается: open ставит его вместе с r.underlay, а замена таблицы здесь его сняла бы.
@@ -730,27 +751,31 @@ func (r *run) underlayFirst(groups []*group) {
 		return
 	}
 	if r.setMarks(want) != nil {
-		r.failUnderlay(need, ports)
+		r.failUnderlay(need, have)
 	}
 }
 
-// failUnderlay снимает с обработки группы, чьего порта нет среди загруженных: без исключения маршрут через выход не добавляется.
-func (r *run) failUnderlay(need []*group, ports []uint16) {
+func covered(g *group, have []nftmark.Underlay) bool {
+	return !slices.ContainsFunc(g.under, func(u nftmark.Underlay) bool { return !slices.Contains(have, u) })
+}
+
+// failUnderlay снимает с обработки группы, чьих исключений нет среди загруженных: без исключения маршрут через выход не добавляется.
+func (r *run) failUnderlay(need []*group, have []nftmark.Underlay) {
 	for _, g := range need {
-		if !slices.Contains(ports, g.port) {
-			r.fail(g, "исключение underlay udp sport %d не загружено, маршрут через выход не добавлен", g.port)
+		if !covered(g, have) {
+			r.fail(g, "исключение underlay %v не загружено, маршрут через выход не добавлен", g.under)
 		}
 	}
 }
 
 func (r *run) marks(groups []*group) bool {
-	loaded, ports, err := r.d.NFT.Marks()
+	loaded, have, err := r.d.NFT.Marks()
 	if err != nil {
 		r.warnf("правила меток: чтение: %v", err)
 		return false
 	}
 	want, ids := r.wantMarks(groups, loaded, false)
-	if sameMarks(loaded, want, ids) && (len(want) == 0 || slices.Equal(ports, r.underlay)) {
+	if sameMarks(loaded, want, ids) && (len(want) == 0 || slices.Equal(have, r.underlay)) {
 		return true
 	}
 	return r.setMarks(want) == nil
@@ -769,7 +794,7 @@ func (r *run) setMarks(want []nftmark.Group) error {
 	}
 	msg := fmt.Sprintf("правила меток обновлены: групп %d (%s)", len(want), strings.Join(names, ", "))
 	if len(want) > 0 && len(underlay) > 0 {
-		msg += fmt.Sprintf("; исключение underlay WireGuard: udp sport %v", underlay)
+		msg += fmt.Sprintf("; исключение underlay WireGuard: %v", underlay)
 	}
 	r.changed("%s", msg)
 	return nil
