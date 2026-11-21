@@ -1,8 +1,10 @@
 package userunit
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -362,9 +364,9 @@ func TestDialRefusesSocketOfOtherOwner(t *testing.T) {
 }
 
 func TestDialSilentSocketTimesOut(t *testing.T) {
-	old := authLimit
-	authLimit = 200 * time.Millisecond
-	t.Cleanup(func() { authLimit = old })
+	old := dialLimit
+	dialLimit = 200 * time.Millisecond
+	t.Cleanup(func() { dialLimit = old })
 	dir := t.TempDir()
 	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса умещается в uint32
 	listenUnix(t, filepath.Join(dir, fmt.Sprint(uid), "systemd", "private"))
@@ -374,6 +376,64 @@ func TestDialSilentSocketTimesOut(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("Dial ждал %v", d)
+	}
+}
+
+// silentAfterAuth отвечает на рукопожатие D-Bus и дальше молчит.
+func silentAfterAuth(t *testing.T, l net.Listener) {
+	t.Helper()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				r := bufio.NewReader(c)
+				if _, err := r.ReadByte(); err != nil {
+					return
+				}
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					switch {
+					case strings.TrimSpace(line) == "AUTH":
+						_, _ = c.Write([]byte("REJECTED EXTERNAL\r\n"))
+					case strings.HasPrefix(line, "AUTH"):
+						_, _ = c.Write([]byte("OK 0123456789abcdef0123456789abcdef\r\n"))
+					case strings.HasPrefix(line, "BEGIN"):
+						_, _ = io.Copy(io.Discard, r)
+						return
+					default:
+						_, _ = c.Write([]byte("ERROR\r\n"))
+					}
+				}
+			}()
+		}
+	}()
+}
+
+func TestDialSilentAfterAuthDoesNotHang(t *testing.T) {
+	old := dialLimit
+	dialLimit = 200 * time.Millisecond
+	t.Cleanup(func() { dialLimit = old })
+	dir := t.TempDir()
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса умещается в uint32
+	silentAfterAuth(t, listenUnix(t, filepath.Join(dir, fmt.Sprint(uid), "systemd", "private")))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if c, err := Dial(t.Context(), dir, uid); err == nil {
+			c.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Dial висит на собеседнике, который молчит после рукопожатия")
 	}
 }
 

@@ -20,8 +20,8 @@ var ErrNotRunning = errors.New("менеджер пользователя не �
 
 const callLimit = 10 * time.Second
 
-// authLimit - переменная ради теста: молчащий сокет пользователя не должен вешать apply.
-var authLimit = callLimit
+// dialLimit - переменная ради теста: молчащий сокет пользователя не должен вешать apply.
+var dialLimit = callLimit
 
 // Status - состояние юнита в менеджере пользователя.
 type Status struct {
@@ -51,6 +51,7 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 	if err := checkSocket(sock, fi, uid); err != nil {
 		return nil, err
 	}
+	var ncs []net.Conn
 	c, err := sd.NewConnection(func() (*godbus.Conn, error) {
 		var d net.Dialer
 		nc, err := d.DialContext(ctx, "unix", sock)
@@ -61,17 +62,18 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 			_ = nc.Close()
 			return nil, err
 		}
+		// NewConnection вызывает AddMatch без контекста: предел держится до её возврата.
+		_ = nc.SetDeadline(time.Now().Add(dialLimit))
+		ncs = append(ncs, nc)
 		conn, err := godbus.NewConn(nc, godbus.WithContext(ctx))
 		if err != nil {
 			_ = nc.Close()
 			return nil, err
 		}
-		_ = nc.SetDeadline(time.Now().Add(authLimit))
 		if err := conn.Auth([]godbus.Auth{godbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		_ = nc.SetDeadline(time.Time{})
 		return conn, nil
 	})
 	if err != nil {
@@ -80,6 +82,9 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 			return nil, ErrNotRunning
 		}
 		return nil, fmt.Errorf("менеджер пользователя %d: %w", uid, err)
+	}
+	for _, nc := range ncs {
+		_ = nc.SetDeadline(time.Time{})
 	}
 	return &Client{c: c}, nil
 }
