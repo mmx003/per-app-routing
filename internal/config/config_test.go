@@ -118,6 +118,17 @@ func TestSystemLookupSeparatesMissingUserFromFailure(t *testing.T) {
 	}
 }
 
+// Неизвестный uid должен быть ErrNoUser: по нему apply снимает запись группы удалённого пользователя.
+func TestSystemLookupUIDSeparatesMissingUserFromFailure(t *testing.T) {
+	if _, err := SystemLookupUID(4000000000); !errors.Is(err, ErrNoUser) {
+		t.Fatalf("err = %v, want ErrNoUser", err)
+	}
+	u, err := SystemLookupUID(0)
+	if err != nil || u.UID != 0 {
+		t.Fatalf("uid 0: %+v, %v", u, err)
+	}
+}
+
 func TestAllErrorsCollected(t *testing.T) {
 	_, errs := parse(t, "groups:\n  my-vpn: {user: a, exit: x}\n  other: {user: ghost, exit: x, bogus: 1}\n")
 	if len(errs) != 3 {

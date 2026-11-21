@@ -681,7 +681,7 @@ func (r *run) removeUnit(name string, o state.Owner) bool {
 			return false
 		}
 	case merr != nil && !errors.Is(merr, userunit.ErrNotRunning):
-		r.warnf("группа %s: менеджер пользователя %s: %v: юнит не снят", name, o.User, merr)
+		r.warnf("группа %s: менеджер пользователя %s (uid %d): %v: юнит не снят", name, o.User, o.UID, merr)
 		return false
 	}
 	removed, err := r.d.Units.Remove(u.Home, u.UID, name)
@@ -693,7 +693,7 @@ func (r *run) removeUnit(name string, o state.Owner) bool {
 		r.warnf("группа %s: удаление юнита %s: %v", name, unit, err)
 		return false
 	case removed:
-		r.changed("группа %s: удалён юнит %s пользователя %s", name, unit, o.User)
+		r.changed("группа %s: удалён юнит %s пользователя %s (uid %d)", name, unit, o.User, o.UID)
 		if merr == nil {
 			if err := m.Reload(r.ctx); err != nil {
 				r.warnf("группа %s: перечитывание юнитов: %v", name, err)

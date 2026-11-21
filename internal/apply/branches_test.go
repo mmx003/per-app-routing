@@ -210,6 +210,9 @@ func TestRunRemovedGroupUnitIsRemovedWhenOwnerLoginChanged(t *testing.T) {
 			if len(stateGroups(t, e)) != 0 {
 				t.Fatalf("запись группы осталась: %v", stateGroups(t, e))
 			}
+			if out := e.stdout.String(); !strings.Contains(out, "удалён юнит vpn.slice пользователя alice (uid 1000)") {
+				t.Fatalf("сообщение не называет uid владельца юнита: %q", out)
+			}
 		})
 	}
 }
@@ -254,6 +257,9 @@ func TestRunRemovedGroupKeepsRecordUntilUnitIsGone(t *testing.T) {
 			mustCode(t, e, CodePartial)
 			if _, ok := stateGroups(t, e)["vpn"]; !ok {
 				t.Fatal("запись группы снята, хотя снятие не завершено")
+			}
+			if tc.name == "Dial" && !strings.Contains(e.stderr.String(), "менеджер пользователя alice (uid 1000)") {
+				t.Fatalf("сообщение не называет uid владельца: %q", e.stderr.String())
 			}
 			if tc.name == "Disable" && !e.f.units[uk(1000, "vpn")] {
 				t.Fatal("файл удалён до выключения юнита: повторить выключение будет не по чему")
