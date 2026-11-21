@@ -15,7 +15,7 @@ cleanup() {
   echo "== уборка: пользователь $(id "$TU" >/dev/null 2>&1 && echo ОСТАЛСЯ || echo удалён), drop-in $([ -d "$DROP" ] && echo ОСТАЛСЯ || echo удалён), netns $(ip netns list | grep -c pahook)"
 }
 trap cleanup EXIT
-ip netns add pahook
+ip netns add pahook; mkdir -p "$DROP"
 
 install -d -o "$TU" -g "$TU" "$H/.config/systemd/user/default.target.wants"
 printf '[Unit]\nRefuseManualStop=yes\n[Install]\nWantedBy=default.target\n' > "$H/.config/systemd/user/pagrp.slice"
@@ -31,11 +31,11 @@ cat > "$HOOK" <<EOF
 exit 0
 EOF
 chmod +x "$HOOK"
-mkdir -p "$DROP"; printf '[Service]\nExecStartPost=-+%s\n' "$HOOK" > "$DROP/90-pa-probe.conf"
+printf '[Service]\nExecStartPost=-+%s\n' "$HOOK" > "$DROP/90-pa-probe.conf"
 systemctl daemon-reload
 
 echo "== 1. старт менеджера пользователя (как вход в сессию)"
-systemctl start "user@$TUID.service"; sleep 2; sed 's/^/  /' "$LOG" 2>/dev/null || echo "  хук не отработал: $(systemctl show -p ExecStartPost --value "user@$TUID.service" | grep -o 'status=[^;]*')"
+systemctl start "user@$TUID.service"; sleep 2; sed 's/^/  /' "$LOG" 2>/dev/null || { echo "  хук не отработал:"; journalctl -b -u "user@$TUID.service" -n 5 --no-pager | sed 's/^/    /'; }
 check() { local out; out=$(nsenter --net=/run/netns/pahook "$NP" check pa grp "$CGP" 0x64); echo "  сверка: $out (код $?)"; }
 check
 echo "== 2. ручная остановка slice группы"
