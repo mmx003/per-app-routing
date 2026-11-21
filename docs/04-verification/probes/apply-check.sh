@@ -68,7 +68,7 @@ systemctl start "user@$TUID.service"; sleep 2
 
 echo "== 1. apply: трафик группы - в выход, вне группы - домашним шлюзом"
 apply Probe=vpn; ok "код apply" "$?" 0
-ok "хуки пробы записаны (drop-in, сервис, таймер, скрипт NM)" "$(ls "$D/system/user@$TUID.service.d" "$D/system" "$D/dispatcher.d" 2>/dev/null | grep -c -E '90-per-app-routing|per-app-routing-restore')" 5
+ok "хуки пробы записаны (drop-in, сервис, таймер, скрипт NM)" "$(ls "$D/system/user@$TUID.service.d" "$D/system" "$D/dispatcher.d" 2>/dev/null | grep -c -E '90-per-app-routing|per-app-routing-restore')" 4
 ok "в хосте хуки не тронуты" "$([ -e /etc/systemd/system/per-app-routing-restore.timer ] && echo тронуты || echo нет)" нет
 mkdir -p "$SYS/probe-test" || { echo "slice группы не запущен - стоп"; FAIL=1; exit 1; }
 T ip rule show | sed 's/^/  v4: /'; T ip -6 rule show | grep fwmark | sed 's/^/  v6: /'

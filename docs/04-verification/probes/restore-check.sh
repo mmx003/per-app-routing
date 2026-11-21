@@ -119,8 +119,10 @@ sleep 0.5; T0=$(date +%s); restore; ok "код restore после ожидани
 positive "restore ждал блокировку (с)" "$(( $(date +%s) - T0 ))"
 wait
 
-echo "== 7. вышедший пользователь: restore тихо пропускает его группу, правила strict остаются"
+echo "== 7. вышедший пользователь: restore снимает устаревшее правило метки, затем молчит, ip rule strict остаются"
 systemctl stop "user@$TUID.service"; sleep 1
+T "$AP" restore --uid "$TUID" "$CFG" "$ST" Probe=vpn >/dev/null 2>&1; ok "код restore" "$?" 0
+ok "правил метки nft после выхода пользователя" "$(T nft list table inet per_app_routing 2>/dev/null | grep -c 'socket cgroupv2')" 0
 OUT=$(T "$AP" restore --uid "$TUID" "$CFG" "$ST" Probe=vpn 2>&1); C=$?
-ok "код restore" "$C" 0; ok "вывод restore" "$OUT" ""
+ok "код повторного restore" "$C" 0; ok "вывод повторного restore" "$OUT" ""
 ok "ip rule группы остались (strict держит её закрытой)" "$(T ip rule show | grep -c fwmark)" 2
