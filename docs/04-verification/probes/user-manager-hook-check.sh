@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Проба ADR-0001 п. 11 б на временном пользователе: ExecStartPost=+ в drop-in его user@<uid>.service, slice с RefuseManualStop; сеть хоста не трогается.
+# Проба ADR-0001 п. 11 б на временном пользователе: ExecStartPost=-+ в drop-in его user@<uid>.service, slice с RefuseManualStop; сеть хоста не трогается.
 set -u
 [ "$(id -u)" = 0 ] || { echo "запускать через sudo"; exit 1; }
 NP=$(realpath "${1:?путь к bin/pa-nftprobe}")
