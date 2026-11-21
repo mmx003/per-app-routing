@@ -437,6 +437,7 @@ func (e *env) deps() Deps {
 		Euid:      e.euid,
 		OwnerUID:  uint32(os.Geteuid()), // #nosec G115 -- uid процесса неотрицателен
 		Lookup:    func(name string) (config.User, error) { return e.lookup(name) },
+		LookupUID: func(uid uint32) (config.User, error) { return e.lookupUID(uid) },
 		Exits:     e.f,
 		Net:       e.f,
 		NFT:       e.f,
@@ -457,6 +458,15 @@ func (e *env) lookup(name string) (config.User, error) {
 		return u, nil
 	}
 	return config.User{}, fmt.Errorf("%w: %s", config.ErrNoUser, name)
+}
+
+func (e *env) lookupUID(uid uint32) (config.User, error) {
+	for _, u := range e.f.users {
+		if u.UID == uid {
+			return u, nil
+		}
+	}
+	return config.User{}, fmt.Errorf("%w: uid %d", config.ErrNoUser, uid)
 }
 
 // run запускает Run с чистыми буферами вывода и журналом.

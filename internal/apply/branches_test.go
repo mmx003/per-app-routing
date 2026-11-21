@@ -182,6 +182,38 @@ func TestRunRemovedGroupOfDeletedUserIsDropped(t *testing.T) {
 	}
 }
 
+// Владелец из состояния ищется по uid: переименованный логин и логин, занятый другим uid, юнит прежнего uid не прячут.
+func TestRunRemovedGroupUnitIsRemovedWhenOwnerLoginChanged(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(e *env)
+	}{
+		{"renamed", func(e *env) {
+			e.f.users["alice2"] = e.f.users["alice"]
+			delete(e.f.users, "alice")
+		}},
+		{"login_taken_by_other_uid", func(e *env) {
+			e.f.users["alice_old"] = e.f.users["alice"]
+			e.f.users["alice"] = config.User{UID: 2000, GID: 2000, Home: "/home/alice_new"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, oneGroup)
+			mustCode(t, e, 0)
+			tc.change(e)
+			removeAll(e)
+			mustCode(t, e, 0)
+			f := e.f
+			if f.units[uk(1000, "vpn")] || f.status[uk(1000, "vpn.slice")].Enabled || f.idx("Disable vpn.slice") < 0 {
+				t.Fatalf("юнит uid 1000 не снят: %v", f.log)
+			}
+			if len(stateGroups(t, e)) != 0 {
+				t.Fatalf("запись группы осталась: %v", stateGroups(t, e))
+			}
+		})
+	}
+}
+
 func TestRunRemovedGroupKeepsRecordUntilUnitIsGone(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -189,7 +221,7 @@ func TestRunRemovedGroupKeepsRecordUntilUnitIsGone(t *testing.T) {
 	}{
 		{"Lookup", func(e *env) func() {
 			e.tweak = func(d *Deps) {
-				d.Lookup = func(string) (config.User, error) { return config.User{}, errors.New("nss недоступен") }
+				d.LookupUID = func(uint32) (config.User, error) { return config.User{}, errors.New("nss недоступен") }
 			}
 			return func() { e.tweak = nil }
 		}},

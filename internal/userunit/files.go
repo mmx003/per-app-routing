@@ -226,7 +226,7 @@ func RemoveSlice(home string, uid uint32, group string) (removed bool, err error
 		}
 		removed = true
 	}
-	link, err := removeWantsLink(dirfd, name)
+	link, err := removeWantsLink(dirfd, home, name)
 	if err != nil {
 		return removed, err
 	}
@@ -238,8 +238,26 @@ func RemoveSlice(home string, uid uint32, group string) (removed bool, err error
 
 const wantsDir = "default.target.wants"
 
-// removeWantsLink снимает симлинк юнита в default.target.wants; обычный файл с этим именем не трогается.
-func removeWantsLink(dirfd int, name string) (bool, error) {
+// ownLinkTarget сообщает, что цель ссылки из default.target.wants - файл утилиты <дом>/.config/systemd/user/<name>: абсолютная цель (так пишет systemctl enable) или относительная от каталога wants.
+func ownLinkTarget(dirfd int, home, name, target string) bool {
+	unitDirs := []string{filepath.Join(append([]string{home}, unitDirParts...)...)}
+	if real, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dirfd)); err == nil { // дом может лежать за симлинком
+		unitDirs = append(unitDirs, real)
+	}
+	for _, dir := range unitDirs {
+		resolved := target
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(dir, wantsDir, resolved)
+		}
+		if filepath.Clean(resolved) == filepath.Join(dir, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// removeWantsLink снимает симлинк юнита в default.target.wants, если он ведёт на файл утилиты; обычный файл и ссылка на чужой одноимённый юнит не трогаются.
+func removeWantsLink(dirfd int, home, name string) (bool, error) {
 	fd, err := openat2(dirfd, wantsDir, unix.O_DIRECTORY|unix.O_RDONLY, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
@@ -259,7 +277,7 @@ func removeWantsLink(dirfd int, name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("%s/%s: %w", wantsDir, name, err)
 	}
-	if filepath.Base(string(buf[:n])) != name {
+	if !ownLinkTarget(dirfd, home, name, string(buf[:n])) {
 		return false, nil
 	}
 	if err := unix.Unlinkat(fd, name, 0); err != nil {

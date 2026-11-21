@@ -654,17 +654,15 @@ func (r *run) removeNetwork(name string, sg state.Group) bool {
 // removeUnit снимает юнит группы у владельца: Disable в менеджере (есть файл и менеджер), затем файл и ссылка; false - следующий apply повторит.
 func (r *run) removeUnit(name string, o state.Owner) bool {
 	unit := userunit.UnitName(name)
-	u, err := r.d.Lookup(o.User)
+	// По uid, а не по логину: логин могли переименовать или отдать другому uid, дом с юнитом остался.
+	u, err := r.d.LookupUID(o.UID)
 	switch {
 	case errors.Is(err, config.ErrNoUser):
-		r.logf("группа %s: пользователя %s больше нет: юнит %s снимать не с чего", name, o.User, unit)
+		r.logf("группа %s: пользователя %s больше нет (uid %d): юнит %s снимать не с чего", name, o.User, o.UID, unit)
 		return true
 	case err != nil:
-		r.warnf("группа %s: пользователь %s: %v: юнит не снят", name, o.User, err)
+		r.warnf("группа %s: пользователь %s (uid %d): %v: юнит не снят", name, o.User, o.UID, err)
 		return false
-	case u.UID != o.UID:
-		r.logf("группа %s: логин %s теперь принадлежит uid %d, а не %d: юнит %s прежнего пользователя не тронут", name, o.User, u.UID, o.UID, unit)
-		return true
 	}
 	present, err := r.d.Units.Check(u.Home, u.UID, name)
 	switch {

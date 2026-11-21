@@ -52,6 +52,9 @@ type User struct {
 // Lookup находит пользователя по имени.
 type Lookup func(name string) (User, error)
 
+// LookupUID находит пользователя по uid: запись состояния помнит uid, а логин за ним могли переименовать или отдать другому.
+type LookupUID func(uid uint32) (User, error)
+
 // Options - швы Load: uid, которому должен принадлежать файл (root), и поиск пользователей.
 type Options struct {
 	OwnerUID uint32
@@ -81,9 +84,19 @@ var ErrNoUser = errors.New("пользователя нет в системе")
 
 // SystemLookup ищет пользователя в системе: при CGO_ENABLED=0 os/user читает только /etc/passwd.
 func SystemLookup(name string) (User, error) {
-	u, err := user.Lookup(name)
+	return systemUser(user.Lookup(name))
+}
+
+// SystemLookupUID ищет пользователя по uid там же, где SystemLookup.
+func SystemLookupUID(uid uint32) (User, error) {
+	return systemUser(user.LookupId(strconv.FormatUint(uint64(uid), 10)))
+}
+
+// systemUser переводит ответ os/user в User; неизвестный пользователь - ErrNoUser, прочий сбой поиска - как есть.
+func systemUser(u *user.User, err error) (User, error) {
 	var unknown user.UnknownUserError
-	if errors.As(err, &unknown) {
+	var unknownID user.UnknownUserIdError
+	if errors.As(err, &unknown) || errors.As(err, &unknownID) {
 		return User{}, fmt.Errorf("%w: %w", ErrNoUser, err)
 	}
 	if err != nil {

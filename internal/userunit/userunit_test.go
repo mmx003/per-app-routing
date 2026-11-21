@@ -318,3 +318,44 @@ func TestDialWithoutSocketIsNotRunning(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotRunning", err)
 	}
 }
+
+func TestRemoveSliceKeepsLinkToForeignSameNameUnit(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if _, err := WriteSlice(home, uid, gid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	unit := filepath.Join(home, ".config/systemd/user/vpn.slice")
+	if err := os.Remove(unit); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		filepath.Join(home, ".local/share/systemd/user/vpn.slice"),
+		"/usr/lib/systemd/user/vpn.slice",
+		"../../../../.local/share/systemd/user/vpn.slice",
+		"../other/vpn.slice",
+	} {
+		link := linkWants(t, home, target)
+		if removed, err := RemoveSlice(home, uid, "vpn"); err != nil || removed {
+			t.Fatalf("цель %s: RemoveSlice = %v, %v, want removed=false", target, removed, err)
+		}
+		if _, err := os.Lstat(link); err != nil {
+			t.Fatalf("цель %s: ссылка на чужой юнит снята: %v", target, err)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemoveSliceRemovesLinkToOwnUnitInRelativeForm(t *testing.T) {
+	home := t.TempDir()
+	uid, _ := ids()
+	link := linkWants(t, home, "../vpn.slice")
+	if removed, err := RemoveSlice(home, uid, "vpn"); err != nil || !removed {
+		t.Fatalf("RemoveSlice = %v, %v, want removed", removed, err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ссылка на файл утилиты в относительной форме осталась: %v", err)
+	}
+}

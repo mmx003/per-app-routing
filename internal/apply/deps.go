@@ -85,6 +85,7 @@ type Deps struct {
 	Euid      int
 	OwnerUID  uint32
 	Lookup    config.Lookup
+	LookupUID config.LookupUID
 	Exits     Exits
 	Net       Net
 	NFT       NFT
@@ -118,6 +119,7 @@ func Live(exits Exits) Deps {
 		Euid:      os.Geteuid(),
 		OwnerUID:  0,
 		Lookup:    config.SystemLookup,
+		LookupUID: config.SystemLookupUID,
 		Exits:     exits,
 		Net:       route.Live{},
 		NFT:       liveNFT{},
