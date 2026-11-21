@@ -17,7 +17,7 @@ import (
 	"per-app-routing/internal/userunit"
 )
 
-const usage = "использование: pa-applyprobe [-config Ф] [-state К] [-run К] [-system К] [-dispatcher К] [-exe П] [-exits Ф] [-nosystem] apply | restore [--uid N | --trigger ДЕЙСТВИЕ]"
+const usage = "использование: pa-applyprobe -config Ф -state К -run К -dispatcher К -exits Ф [-system К] [-exe П] [-nosystem] apply | restore [--uid N | --trigger ДЕЙСТВИЕ]"
 
 // fileExits - выходы из файла строк <соединение>=<интерфейс>, читается при каждом вопросе: правкой файла проба опускает и поднимает выход; соединение без интерфейса и отсутствующее в файле не активны.
 type fileExits string
@@ -69,36 +69,60 @@ func (noManager) Close()                                {}
 
 func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
 
-func run(args []string, stderr io.Writer) int {
+// options - разобранная командная строка пробы.
+type options struct {
+	paths  apply.Paths
+	exe    string
+	exits  string
+	noSys  bool
+	cmd    string
+	cmdArg []string
+}
+
+// parse: пути -config, -state, -run, -dispatcher без умолчаний, иначе пропущенный флаг направил бы пробу (root) на рабочие пути хоста.
+func parse(args []string) (options, bool) {
 	p := apply.DefaultPaths()
+	p.Config, p.StateDir, p.RunDir, p.DispatcherDir = "", "", "", ""
 	p.SystemDir = "/run/systemd/system"
+	var o options
 	fs := flag.NewFlagSet("pa-applyprobe", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&p.Config, "config", p.Config, "")
-	fs.StringVar(&p.StateDir, "state", p.StateDir, "")
-	fs.StringVar(&p.RunDir, "run", p.RunDir, "")
+	fs.StringVar(&p.Config, "config", "", "")
+	fs.StringVar(&p.StateDir, "state", "", "")
+	fs.StringVar(&p.RunDir, "run", "", "")
 	fs.StringVar(&p.SystemDir, "system", p.SystemDir, "")
-	fs.StringVar(&p.DispatcherDir, "dispatcher", p.DispatcherDir, "")
-	exe := fs.String("exe", "", "")
-	exits := fs.String("exits", "", "")
-	noSys := fs.Bool("nosystem", false, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() == 0 || *exits == "" {
+	fs.StringVar(&p.DispatcherDir, "dispatcher", "", "")
+	fs.StringVar(&o.exe, "exe", "", "")
+	fs.StringVar(&o.exits, "exits", "", "")
+	fs.BoolVar(&o.noSys, "nosystem", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() == 0 || o.exits == "" ||
+		p.Config == "" || p.StateDir == "" || p.RunDir == "" || p.DispatcherDir == "" || p.SystemDir == "" {
+		return options{}, false
+	}
+	o.paths, o.cmd, o.cmdArg = p, fs.Arg(0), fs.Args()[1:]
+	return o, true
+}
+
+func run(args []string, stderr io.Writer) int {
+	o, ok := parse(args)
+	if !ok {
 		_, _ = fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	d := apply.Live(fileExits(*exits))
-	if *exe != "" {
-		real, err := filepath.EvalSymlinks(*exe)
+	p := o.paths
+	d := apply.Live(fileExits(o.exits))
+	if o.exe != "" {
+		real, err := filepath.EvalSymlinks(o.exe)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err)
 			return 2
 		}
 		d.Exe = func() (string, error) { return real, nil }
 	}
-	if *noSys {
+	if o.noSys {
 		d.System, d.TrustPath = noSystem{}, func(string) error { return nil }
 	}
-	cmd, rest := fs.Arg(0), fs.Args()[1:]
+	cmd, rest := o.cmd, o.cmdArg
 	switch {
 	case cmd == "apply" && len(rest) == 0:
 		return apply.Run(context.Background(), d, p, apply.Mode{})

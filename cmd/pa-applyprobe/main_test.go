@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -56,6 +58,45 @@ func TestRunRejectsMissingExitsAndUnknownCommand(t *testing.T) {
 	}
 	if c := run([]string{"-exits", "x", "bogus"}, &b); c != 2 {
 		t.Errorf("неизвестная команда: код %d", c)
+	}
+}
+
+// Без одного из флагов путей проба не стартует: умолчаний на рабочие пути хоста нет.
+func TestParseRequiresEveryPathFlag(t *testing.T) {
+	d := t.TempDir()
+	all := map[string]string{"-config": filepath.Join(d, "c.yaml"), "-state": d, "-run": d, "-dispatcher": d, "-exits": filepath.Join(d, "exits")}
+	build := func(skip string) []string {
+		var a []string
+		for k, v := range all {
+			if k != skip {
+				a = append(a, k, v)
+			}
+		}
+		return append(a, "apply")
+	}
+	o, ok := parse(build(""))
+	if !ok || o.paths.Config != all["-config"] || o.paths.StateDir != d || o.paths.RunDir != d || o.paths.DispatcherDir != d || o.cmd != "apply" {
+		t.Fatalf("полный набор флагов не принят: ok=%v %+v", ok, o.paths)
+	}
+	for skip := range all {
+		if _, ok := parse(build(skip)); ok {
+			t.Errorf("без %s проба стартует", skip)
+		}
+	}
+	if _, ok := parse(append(build("-state"), "-state", "")); ok {
+		t.Error("пустой -state принят")
+	}
+}
+
+func TestRunWithoutPathFlagsExitsWithUsageAndTouchesNothing(t *testing.T) {
+	d := t.TempDir()
+	ex := filepath.Join(d, "exits")
+	var b bytes.Buffer
+	if c := run([]string{"-exits", ex, "apply"}, &b); c != 2 || !strings.Contains(b.String(), "использование") {
+		t.Fatalf("код %d, вывод %q", c, b.String())
+	}
+	if ents, _ := os.ReadDir(d); len(ents) != 0 {
+		t.Errorf("проба оставила файлы: %v", ents)
 	}
 }
 
