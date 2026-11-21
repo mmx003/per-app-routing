@@ -8,11 +8,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/hooks"
+	"per-app-routing/internal/marker"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nm"
 	"per-app-routing/internal/state"
@@ -342,7 +344,7 @@ func TestRestoreRefusesNonRoot(t *testing.T) {
 	}
 }
 
-func TestRestoreWaitsForLockAndGivesUp(t *testing.T) {
+func TestRestoreGivesUpWhenLockStaysBusy(t *testing.T) {
 	e := appliedAndRebooted(t, oneGroup)
 	unlock, err := state.Lock(e.paths.StateDir)
 	if err != nil {
@@ -519,5 +521,199 @@ func TestTriggerNeverFailsNetworkManagerQueue(t *testing.T) {
 	e.paths.RunDir = filepath.Join(blocker, "run")
 	if code := Trigger(context.Background(), e.deps(), e.paths, "up"); code != 0 || e.stderr.String() == "" {
 		t.Fatalf("RunDir: код %d, stderr %q", code, e.stderr.String())
+	}
+}
+
+// Запуск из хука ждёт блокировку, а не отказывает сразу, как ручной apply: блокировка отпущена посреди ожидания.
+func TestRestoreWaitsForBusyLockAndThenRestores(t *testing.T) {
+	e := appliedAndRebooted(t, oneGroup)
+	unlock, err := state.Lock(e.paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(300*time.Millisecond, unlock)
+	defer timer.Stop()
+	mustRestore(t, e, nil, 0)
+	if len(e.f.marks) != 1 || e.f.idx("Start vpn.slice") < 0 {
+		t.Fatalf("после ожидания блокировки система не восстановлена: %v", e.f.log)
+	}
+}
+
+func TestApplyDoesNotWaitForBusyLock(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	unlock, err := state.Lock(e.paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	start := time.Now()
+	mustCode(t, e, CodePartial)
+	if time.Since(start) > 200*time.Millisecond || !strings.Contains(e.stderr.String(), state.ErrLocked.Error()) || len(e.f.log) != 0 {
+		t.Fatalf("за %v, stderr %q, журнал %v", time.Since(start), e.stderr.String(), e.f.log)
+	}
+}
+
+func TestApplyKeepsDropInOfFormerOwnerUntilItsUnitIsGone(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	mustCode(t, e, 0)
+	e.setConfig("groups:\n  vpn:\n    user: bob\n    exit: Office\n")
+	e.f.fail["Remove"] = errors.New("диск")
+	mustCode(t, e, CodePartial)
+	st, err := state.Load(e.paths.StateDir)
+	if err != nil || len(st.Groups["vpn"].Former) != 1 || st.Groups["vpn"].Former[0].UID != 1000 {
+		t.Fatalf("прежний владелец не в состоянии: %+v, %v", st.Groups["vpn"], err)
+	}
+	dropIn := func(uid uint32) string {
+		return filepath.Join(hooks.DropInDir(e.paths.SystemDir, uid), hooks.DropInName)
+	}
+	for _, uid := range []uint32{1000, 1001} {
+		if _, err := os.Stat(dropIn(uid)); err != nil {
+			t.Fatalf("drop-in uid %d при недоснятой группе: %v", uid, err)
+		}
+	}
+	delete(e.f.fail, "Remove")
+	mustCode(t, e, 0)
+	if _, err := os.Stat(dropIn(1000)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("drop-in прежнего владельца остался после снятия его юнита: %v", err)
+	}
+	if _, err := os.Stat(dropIn(1001)); err != nil {
+		t.Fatalf("drop-in нового владельца: %v", err)
+	}
+}
+
+func TestRestoreForUserNeverTouchesOtherUsersGroups(t *testing.T) {
+	e := newEnv(t, twoUsers)
+	mustCode(t, e, 0)
+	e.reboot()
+	e.f.dials = map[uint32]int{}
+	bob := uint32(1001)
+	mustRestore(t, e, &bob, 0)
+	f := e.f
+	if f.idx("Start b.slice") < 0 {
+		t.Fatalf("группа пользователя не открыта: %v", f.log)
+	}
+	if f.dials[1000] != 0 {
+		t.Fatalf("менеджер чужого пользователя открывали %d раз", f.dials[1000])
+	}
+	for _, p := range []string{"Start a.slice", "FlagOpen a ", "WriteUnit a", "SetMarks  guard=a", "SetMarks a"} {
+		if f.idx(p) >= 0 {
+			t.Fatalf("тронута группа другого пользователя (%s): %v", p, f.log)
+		}
+	}
+}
+
+func TestRestoreFollowsTheLatestAppliedConfig(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	mustCode(t, e, 0)
+	e.setConfig("groups:\n  vpn:\n    user: alice\n    exit: Home\n")
+	mustCode(t, e, 0)
+	e.reboot()
+	if err := os.Remove(e.paths.Config); err != nil {
+		t.Fatal(err)
+	}
+	mustRestore(t, e, nil, 0)
+	if e.f.idx("RouteAdd table=1000 0.0.0.0/0 dev=2") < 0 || e.f.idx("RouteAdd table=1000 0.0.0.0/0 dev=3") >= 0 {
+		t.Fatalf("восстановлен не последний применённый конфиг (выход Home - устройство 2): %v", e.f.log)
+	}
+}
+
+func TestRestoreNarrowsMasqueradeAfterExitDeviceChange(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	mustCode(t, e, 0)
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "wlp"}
+	mustRestore(t, e, nil, 0)
+	if len(e.f.masq) != 1 || e.f.masq[0].Iface != "wlp" {
+		t.Fatalf("masquerade после смены устройства выхода: %v", masqNames(e.f.masq))
+	}
+	mustRestore(t, e, nil, 0)
+	if len(e.f.log) != 0 {
+		t.Fatalf("сошедшаяся система изменена: %v", e.f.log)
+	}
+}
+
+func foreignHook(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { // #nosec G301 -- временный каталог теста
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("чужой\n"), 0o644); err != nil { // #nosec G306 -- временный каталог теста
+		t.Fatal(err)
+	}
+}
+
+func TestApplyEnablesNoTimerOverForeignServiceOrTimer(t *testing.T) {
+	for name, file := range map[string]string{"сервис": hooks.ServiceName, "таймер": hooks.TimerName} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, oneGroup)
+			p := filepath.Join(e.paths.SystemDir, file)
+			foreignHook(t, p)
+			mustCode(t, e, CodePartial)
+			if !strings.Contains(e.stderr.String(), p+": чужой файл") {
+				t.Fatalf("stderr: %q", e.stderr.String())
+			}
+			if e.f.idx("SysEnable") >= 0 || e.f.idx("SysStart") >= 0 {
+				t.Fatalf("таймер включён поверх чужого файла: %v", e.f.log)
+			}
+			if b, err := readFile(p); err != nil || string(b) != "чужой\n" {
+				t.Fatalf("%s тронут: %q, %v", p, b, err)
+			}
+		})
+	}
+}
+
+func TestApplyWithoutGroupsNeverStopsForeignTimer(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	mustCode(t, e, 0)
+	timer := filepath.Join(e.paths.SystemDir, hooks.TimerName)
+	if err := os.WriteFile(timer, []byte("чужой\n"), 0o644); err != nil { // #nosec G306 -- временный каталог теста
+		t.Fatal(err)
+	}
+	removeAll(e)
+	mustCode(t, e, 0)
+	if e.f.idx("SysStop "+hooks.TimerName) >= 0 || e.f.idx("SysDisable "+hooks.TimerName) >= 0 {
+		t.Fatalf("остановлен или выключен чужой таймер: %v", e.f.log)
+	}
+	if b, err := readFile(timer); err != nil || string(b) != "чужой\n" {
+		t.Fatalf("чужой таймер тронут: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.paths.SystemDir, hooks.ServiceName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("свой сервис не снят: %v", err)
+	}
+}
+
+func TestApplyReloadsSystemManagerWhenOnlyServiceOrTimerWasRewritten(t *testing.T) {
+	for _, name := range []string{hooks.ServiceName, hooks.TimerName} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, oneGroup)
+			mustCode(t, e, 0)
+			p := filepath.Join(e.paths.SystemDir, name)
+			if err := os.WriteFile(p, []byte(marker.Prefix+"старый текст\n"), 0o644); err != nil { // #nosec G306 -- временный каталог теста
+				t.Fatal(err)
+			}
+			mustCode(t, e, 0)
+			if e.f.idx("ReloadSystem") < 0 {
+				t.Fatalf("юниты не перечитаны после перезаписи %s: %v", name, e.f.log)
+			}
+			if b, _ := readFile(p); len(b) == 0 || strings.Contains(string(b), "старый текст") {
+				t.Fatalf("%s не переписан: %q", name, b)
+			}
+		})
+	}
+}
+
+func TestApplyReloadsSystemManagerWhenItReportsNeedReload(t *testing.T) {
+	for _, unit := range []string{hooks.TimerName, hooks.ServiceName, hooks.UserUnit(1000)} {
+		t.Run(unit, func(t *testing.T) {
+			e := newEnv(t, oneGroup)
+			mustCode(t, e, 0)
+			key := "sys/" + unit
+			s := e.f.status[key]
+			s.NeedReload = true
+			e.f.status[key] = s
+			mustCode(t, e, 0)
+			if e.f.idx("ReloadSystem") < 0 {
+				t.Fatalf("NeedReload у %s не привёл к перечитыванию: %v", unit, e.f.log)
+			}
+		})
 	}
 }

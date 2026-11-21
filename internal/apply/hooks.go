@@ -110,9 +110,9 @@ func (r *run) installHooks(uids []uint32, exe string) {
 		ch, _ := r.putHook(p, hooks.DropIn(exe, uid), 0o644)
 		changed = changed || ch
 	}
-	_, svcOK := r.putHook(filepath.Join(sys, hooks.ServiceName), hooks.Service(exe), 0o644)
-	_, timerOK := r.putHook(filepath.Join(sys, hooks.TimerName), hooks.Timer(), 0o644)
-	// изменения юнитов сервиса и таймера учитываются ниже по NeedReload: Put сообщил о записи через changed
+	chSvc, svcOK := r.putHook(filepath.Join(sys, hooks.ServiceName), hooks.Service(exe), 0o644)
+	chTimer, timerOK := r.putHook(filepath.Join(sys, hooks.TimerName), hooks.Timer(), 0o644)
+	changed = changed || chSvc || chTimer
 	if r.dispatcherDirOK() {
 		ch, _ := r.putHook(filepath.Join(r.p.DispatcherDir, hooks.DispatcherName), hooks.Dispatcher(exe), 0o755)
 		changed = changed || ch
@@ -122,7 +122,6 @@ func (r *run) installHooks(uids []uint32, exe string) {
 	if r.dropStaleDropIns(keep) {
 		changed = true
 	}
-	changed = changed || r.unitFilesChanged()
 	sm, err := r.d.System.Dial(r.ctx)
 	if err != nil {
 		r.warnf("системный менеджер: %v: юниты не перечитаны, таймер не включён", err)
@@ -177,16 +176,6 @@ func (r *run) installHooks(uids []uint32, exe string) {
 	}
 }
 
-// unitFilesChanged сообщает, что в этом запуске записаны юниты сервиса или таймера (запись уже внесена в r.changes).
-func (r *run) unitFilesChanged() bool {
-	for _, c := range r.changes {
-		if c == "записан "+filepath.Join(r.p.SystemDir, hooks.ServiceName) || c == "записан "+filepath.Join(r.p.SystemDir, hooks.TimerName) {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *run) removeHooks() {
 	sys := r.p.SystemDir
 	changed := r.dropStaleDropIns(nil)
@@ -199,18 +188,12 @@ func (r *run) removeHooks() {
 	if !changed && !timerExists && !serviceExists {
 		return
 	}
-	var sm Manager
-	if timerExists || serviceExists || changed {
-		var err error
-		if sm, err = r.d.System.Dial(r.ctx); err != nil {
-			r.warnf("системный менеджер: %v: таймер и сервис не сняты", err)
-			if changed {
-				return
-			}
-			return
-		}
-		defer sm.Close()
+	sm, err := r.d.System.Dial(r.ctx)
+	if err != nil {
+		r.warnf("системный менеджер: %v: таймер и сервис не сняты", err)
+		return
 	}
+	defer sm.Close()
 	if timerOwn && !r.stopTimer(sm) {
 		return
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/hooks"
@@ -160,10 +161,26 @@ func Live(exits Exits) Deps {
 		Exe:       hooks.Exe,
 		TrustPath: hooks.Trust,
 		LockWait:  func(ctx context.Context, dir string) (func(), error) { return state.LockWait(ctx, dir, LockWaitLimit) },
-		Journal:   os.Getenv("JOURNAL_STREAM") != "",
+		Journal:   liveJournal(),
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
 	}
+}
+
+// journalStream сообщает, что JOURNAL_STREAM называет то же соединение (dev:ino), что и дескриптор вывода.
+func journalStream(env string, dev, ino uint64) bool { return env == fmt.Sprintf("%d:%d", dev, ino) }
+
+// liveJournal - stderr процесса подключён к журналу: сама JOURNAL_STREAM наследуется и процессами, чей stderr уже терминал.
+func liveJournal() bool {
+	env := os.Getenv("JOURNAL_STREAM")
+	if env == "" {
+		return false
+	}
+	var st unix.Stat_t
+	if unix.Fstat(int(os.Stderr.Fd()), &st) != nil {
+		return false
+	}
+	return journalStream(env, uint64(st.Dev), uint64(st.Ino)) // #nosec G115 -- dev и ino неотрицательны
 }
 
 // LockWaitLimit - сколько запуск из хука или таймера ждёт блокировку: вместе с остальным укладывается в 60 с, меньше TimeoutStartSec user@.

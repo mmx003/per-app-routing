@@ -49,6 +49,7 @@ type fake struct {
 	masq     []nftmasq.Entry
 	users    map[string]config.User
 	flags    map[string]bool // открытые флаги групп: uid/группа
+	dials    map[uint32]int  // сколько раз открывали менеджер пользователя
 
 	ruleAddErr error
 	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
@@ -73,6 +74,7 @@ func newFake() *fake {
 		nextID:  100,
 		marks:   map[string]nftmark.LoadedRule{},
 		flags:   map[string]bool{},
+		dials:   map[uint32]int{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
 			"bob":   {UID: 1001, GID: 1001, Home: "/home/bob"},
@@ -362,6 +364,7 @@ func (l fakeFlags) Close(uid uint32) error {
 }
 
 func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
+	f.dials[uid]++
 	if err := f.dialErr[uid]; err != nil {
 		return nil, err
 	}

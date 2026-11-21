@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"per-app-routing/internal/marker"
 )
 
 var (
@@ -148,7 +150,7 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 	if cur != nil && bytes.Equal(cur, data) {
 		return false, nil
 	}
-	if cur != nil && !IsOwn(cur) {
+	if cur != nil && !marker.IsOwn(cur) {
 		return false, fmt.Errorf("%s/%s/%s: %w", home, strings.Join(unitDirParts, "/"), name, ErrForeign)
 	}
 	tmp := fmt.Sprintf(".%s.tmp-%d", name, os.Getpid())
@@ -196,7 +198,7 @@ func CheckSlice(home string, uid uint32, group string) (present bool, err error)
 	if err != nil || cur == nil {
 		return false, err
 	}
-	if !IsOwn(cur) {
+	if !marker.IsOwn(cur) {
 		return false, fmt.Errorf("%s: %w", UnitName(group), ErrForeign)
 	}
 	return true, nil
@@ -217,7 +219,7 @@ func RemoveSlice(home string, uid uint32, group string) (removed bool, err error
 	if err != nil {
 		return false, err
 	}
-	if cur != nil && !IsOwn(cur) {
+	if cur != nil && !marker.IsOwn(cur) {
 		return false, fmt.Errorf("%s: %w", name, ErrForeign)
 	}
 	if cur != nil {

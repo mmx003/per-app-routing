@@ -282,6 +282,7 @@ func (r *run) restore() int {
 		}
 	}
 	if marksOK := r.converge(groups); marksOK {
+		r.syncMasq(groups, false)
 		for _, g := range groups {
 			r.dropStale(g)
 		}

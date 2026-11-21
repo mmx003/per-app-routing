@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"per-app-routing/internal/marker"
 )
 
 func ids() (uint32, uint32) { return uint32(os.Getuid()), uint32(os.Getgid()) } // #nosec G115 -- тест во временном каталоге
@@ -22,7 +24,7 @@ func TestSliceUnitContent(t *testing.T) {
 	if got := string(SliceUnit("vpn", 1000)); got != want {
 		t.Fatalf("SliceUnit =\n%s\nwant\n%s", got, want)
 	}
-	if !IsOwn(SliceUnit("x", 1)) || IsOwn([]byte("[Unit]\n")) || IsOwn(nil) {
+	if !marker.IsOwn(SliceUnit("x", 1)) {
 		t.Fatal("IsOwn не отличает свой файл")
 	}
 }

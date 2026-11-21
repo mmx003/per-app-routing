@@ -13,10 +13,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/atomicfile"
+	"per-app-routing/internal/marker"
+	"per-app-routing/internal/userunit"
 )
-
-// Marker - начало первой строки файла утилиты (у скрипта - второй, после shebang): по нему утилита узнаёт свой файл.
-const Marker = "# per-app-routing: "
 
 // Имена файлов хуков.
 const (
@@ -44,36 +43,36 @@ func DropInDir(systemDir string, uid uint32) string {
 	return filepath.Join(systemDir, UserUnit(uid)+".d")
 }
 
-// DropIn - drop-in user@<uid>.service: ExecStartPre закрывает группы, ExecStartPost открывает; "-" - сбой не мешает входу, "+" - полные права.
+// DropIn - drop-in user@<uid>.service: ExecStartPre закрывает группы (rm, а не утилита: сбой или пропажа бинарника не оставляет slice открытым по флагу прошлого экземпляра), ExecStartPost открывает; "-" - сбой не мешает входу, "+" - полные права.
 func DropIn(exe string, uid uint32) []byte {
-	return []byte(fmt.Sprintf(Marker+"drop-in %s; файл ведёт утилита\n[Service]\nExecStartPre=-+%s restore --close --uid %d\nExecStartPost=-+%s restore --uid %d\n",
-		UserUnit(uid), exe, uid, exe, uid))
+	return []byte(fmt.Sprintf(marker.Prefix+"drop-in %s; файл ведёт утилита\n[Service]\nExecStartPre=-+rm -rf -- %s\nExecStartPost=-+%s restore --uid %d\n",
+		UserUnit(uid), userunit.FlagUserDir(uid), exe, uid))
 }
 
 // Service - сервис сверки: пересобирает таблицы и правила по снимку последнего применённого.
 func Service(exe string) []byte {
-	return []byte(fmt.Sprintf(Marker+"сверка групп; файл ведёт утилита\n[Unit]\nDescription=per-app-routing: restore groups\nStartLimitIntervalSec=0\n"+
+	return []byte(fmt.Sprintf(marker.Prefix+"сверка групп; файл ведёт утилита\n[Unit]\nDescription=per-app-routing: restore groups\nStartLimitIntervalSec=0\n"+
 		"[Service]\nType=oneshot\nExecStart=%s restore\nTimeoutStartSec=90\nLogLevelMax=notice\n", exe))
 }
 
 // Timer - таймер сверки: первая сверка через 10 с после загрузки, дальше каждые 15 с (с запуском - в пределах 30 с, NFR-001).
 func Timer() []byte {
-	return []byte(Marker + "таймер сверки групп; файл ведёт утилита\n[Unit]\nDescription=per-app-routing: periodic restore\n" +
+	return []byte(marker.Prefix + "таймер сверки групп; файл ведёт утилита\n[Unit]\nDescription=per-app-routing: periodic restore\n" +
 		"[Timer]\nOnBootSec=10s\nOnUnitActiveSec=15s\nAccuracySec=1s\nUnit=" + ServiceName + "\n[Install]\nWantedBy=timers.target\n")
 }
 
 // Dispatcher - скрипт dispatcher.d NetworkManager: только вызывает бинарник, ни ip, ни nft, ни systemctl.
 func Dispatcher(exe string) []byte {
-	return []byte(fmt.Sprintf("#!/bin/sh\n"+Marker+"скрипт NetworkManager; файл ведёт утилита\nexec '%s' restore --trigger \"$2\"\n", exe))
+	return []byte(fmt.Sprintf("#!/bin/sh\n"+marker.Prefix+"скрипт NetworkManager; файл ведёт утилита\nexec '%s' restore --trigger \"$2\"\n", exe))
 }
 
 // IsOwn сообщает, что файл помечен утилитой: маркер в первой строке, а после shebang - во второй.
 func IsOwn(data []byte) bool {
 	first, rest, _ := bytes.Cut(data, []byte("\n"))
 	if bytes.HasPrefix(first, []byte("#!")) {
-		first, _, _ = bytes.Cut(rest, []byte("\n"))
+		return marker.IsOwn(rest)
 	}
-	return bytes.HasPrefix(first, []byte(Marker))
+	return marker.IsOwn(data)
 }
 
 // read читает файл хука без следования по симлинку; файла нет - exists=false; симлинк и не обычный файл - ErrForeign.

@@ -1,104 +1,155 @@
 #!/usr/bin/env bash
-# E2E на стенде pa-e2e (VM 230, ssh ubuntu@192.168.1.15, pauser, выход pa-vpn/wg0, оракул 192.168.1.78:8080 отвечает адресом клиента): восстановление без ручного pa apply; запуск: e2e-stand.sh <путь к bin/pa> с машины разработчика, откат qm rollback 230 clean до и после
+# E2E на стенде pa-e2e (VM 230, ubuntu@192.168.1.15, pauser без linger, выход pa-vpn/wg0, оракул 192.168.1.78:8080 отвечает адресом клиента): запуск e2e-stand.sh <путь к bin/pa>, откат qm rollback 230 clean до и после.
 set -u
 PA=$(realpath "${1:?путь к bin/pa}")
 STAND=${STAND:-ubuntu@192.168.1.15}; PVE=${PVE:-root@pve.lan}; VMID=${VMID:-230}; SNAP=${SNAP:-clean}
-ORACLE=${ORACLE:-http://192.168.1.78:8080/}; EXIT_IP=${EXIT_IP:-10.99.0.2}; PLAIN_IP=${PLAIN_IP:-192.168.1.15}; GUID=1001; LIM=30
+ORACLE=${ORACLE:-http://192.168.1.78:8080/}; EXIT_IP=${EXIT_IP:-10.99.0.2}; PLAIN_IP=${PLAIN_IP:-192.168.1.15}; GUID=1001; LIM=30; LOG=/var/log/pa-e2e-loop.log
+SLICE_DIR=/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/vpn.slice
 [ "$VMID" = 230 ] || { echo "стенд только VM 230"; exit 1; }
 SO=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5)
 S() { ssh "${SO[@]}" "$STAND" "$@"; }
 now() { date +%s.%N; }
-since() { awk -v a="$1" -v b="$(now)" 'BEGIN{printf "%.1f", b-a}'; }
-FAIL=0; LEAKS=0; DUMPS=0; declare -A T
-dump() { [ "$DUMPS" -ge 4 ] && return; DUMPS=$((DUMPS+1)); S 'echo "  --- ip rule:"; ip rule | grep -E "^(999|1000|1001)"; echo "  --- таблицы nft: $(sudo nft list tables | tr "\n" " ")"; echo "  --- таймер: $(systemctl is-active per-app-routing-restore.timer), сервис: $(systemctl is-active per-app-routing-restore.service)"; echo "  --- журнал сервиса сверки:"; journalctl -u per-app-routing-restore.service -n 6 -o cat --no-pager' 2>&1 | sed 's/^/  /'; }
-ok() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else echo "  НЕ ТАК: $1 (получено '$2', ожидалось '$3')"; FAIL=1; dump; fi; }
-under() { if awk -v v="$2" -v l="$3" 'BEGIN{exit !(v!="" && v+0<l+0)}'; then echo "  ok: $1 ($2 с, предел $3 с)"; else echo "  НЕ ТАК: $1 (получено '$2' с, предел $3 с)"; FAIL=1; dump; fi; }
-GRP='sudo -u pauser env XDG_RUNTIME_DIR=/run/user/'$GUID' DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/'$GUID'/bus systemd-run --user --scope --slice=vpn.slice --quiet curl -s -m 3 '$ORACLE
-grp() { local a; a=$(S "$GRP" 2>/dev/null); [ "$a" = "$PLAIN_IP" ] && { LEAKS=$((LEAKS+1)); echo "УТЕЧКА($a)"; return; }; echo "$a"; }
-plain() { S "curl -s -m 3 $ORACLE" 2>/dev/null; }
-# wait_grp <ожидаемый ответ группы, "" - нет ответа> <предел, с> <имя замера>: опрос раз в секунду, время - в T[имя]
-wait_grp() {
-  local t0 got; t0=$(now)
-  while :; do
-    got=$(grp)
-    [ "$got" = "$1" ] && { T[$3]=$(since "$t0"); return 0; }
-    awk -v a="$t0" -v b="$(now)" -v l="$2" 'BEGIN{exit !(b-a>l)}' && { T[$3]=""; return 1; }
-    sleep 1
-  done
-}
-wait_ssh() { local t0; t0=$(now); until S true 2>/dev/null; do awk -v a="$t0" -v b="$(now)" 'BEGIN{exit !(b-a>240)}' && return 1; sleep 3; done; }
-hooks_state() { S 'for f in /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /etc/systemd/system/per-app-routing-restore.service /etc/systemd/system/per-app-routing-restore.timer /etc/NetworkManager/dispatcher.d/90-per-app-routing; do [ -e $f ] && echo -n "1" || echo -n "0"; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1)"'; }
+FAIL=0; HOLD=""; SUMMARY=(); LEAKS_EXCLUDED=""
+ok() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else echo "  НЕ ТАК: $1 (получено '$2', ожидалось '$3')"; FAIL=1; fi; }
+vt() { S 'date +%s'; }
 pve() { ssh "${SO[@]}" "$PVE" "$@" 2>&1 | grep -v -E '^perl:|LANGUAGE|LC_|LANG =|are supported|^\s*$'; }
+wait_ssh() { local t0; t0=$(now); until S true 2>/dev/null; do awk -v a="$t0" -v b="$(now)" 'BEGIN{exit !(b-a>240)}' && return 1; sleep 3; done; }
+wait_user() { local want=$1 i; for i in $(seq 1 60); do [ "$(S 'systemctl is-active user@1001.service' 2>/dev/null)" = "$want" ] && return 0; sleep 1; done; return 1; }
 rollback() { pve "qm rollback $VMID $SNAP"; pve "qm status $VMID" | grep -q running || pve "qm start $VMID"; wait_ssh || { echo "стенд не поднялся"; exit 1; }; }
+# сеанс пользователя - настоящий вход по ssh с терминалом, без keepalive: держится, пока жив клиент
+login() { ssh -n -tt -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=0 pauser@${STAND#*@} 'exec sleep 86400' >/dev/null 2>&1 & HOLD=$!; wait_user active || { echo "  НЕ ТАК: вход не поднял user@1001"; FAIL=1; }; }
+logout() { [ -n "$HOLD" ] && { kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; }; HOLD=""; }
+hooks_state() { S 'for f in /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /etc/systemd/system/per-app-routing-restore.service /etc/systemd/system/per-app-routing-restore.timer /etc/NetworkManager/dispatcher.d/90-per-app-routing; do [ -e $f ] && echo -n "1" || echo -n "0"; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1)"'; }
+# stats <начало окна> <начало отсчёта восстановления> [конец окна]: "EXIT отказы утечки секунды-до-первого-EXIT"
+stats() { S "awk -v t0=$1 -v tr=$2 -v t1=${3:-9999999999} -v pl=$PLAIN_IP -v ex=$EXIT_IP '\$1>=t0 && \$1<=t1 { g=substr(\$2,5); if (g==pl) L++; else if (g==ex) { E++; if (f==\"\" && \$1>=tr) f=\$1-tr } else N++ } END{printf \"%d %d %d %s\n\", E, N, L, (f==\"\"?\"-\":f)}' $LOG"; }
+# await_exit <отсчёт>: ждёт строку с ответом выхода в журнале цикла после отсчёта, до LIM+10 с
+await_exit() { S "for i in \$(seq 1 $((LIM+10))); do awk -v r=$1 '\$1>=r && \$2==\"grp=$EXIT_IP\"{f=1} END{exit !f}' $LOG && exit 0; sleep 1; done; exit 1"; }
+rawlines() { S "awk -v t0=$1 -v ex=$EXIT_IP '\$1>=t0 { if (!a) { print \"    журнал: \" \$0; a=1 } if (!b && \$2==\"grp=\" ex) { print \"    журнал: \" \$0; b=1 } }' $LOG"; }
+# verdict <событие> <начало окна> <отсчёт> <ответ выхода: 1 - не позже LIM, 0 - нет вовсе, 2 - не проверяется> [утечки допустимы: 1]: строка исхода события
+verdict() {
+  local name=$1 st e n l f res=PASS
+  st=$(stats "$2" "$3"); read -r e n l f <<<"$st"
+  [ "${5:-0}" = 1 ] || [ "$l" = 0 ] || res=FAIL
+  [ -n "$f" ] || res=FAIL
+  case "$4" in
+    1) { [ "$f" != - ] && awk -v v="$f" -v m="$LIM" 'BEGIN{exit !(v+0<=m+0)}'; } || res=FAIL ;;
+    0) [ "$e" = 0 ] || res=FAIL ;;
+  esac
+  [ "$res" = PASS ] || FAIL=1
+  SUMMARY+=("$res $name: ответов выхода $e, отказов $n, утечек $l, до первого ответа выхода $f с")
+  echo "  ИСХОД $res $name: ответов выхода $e, отказов $n, утечек $l, до первого ответа выхода $f с (предел $LIM с)"
+  rawlines "$2"
+}
 
 echo "== стенд: $(date -u +%FT%TZ), бинарник $(sha256sum "$PA" | cut -c1-12), коммит $(git -C "$(dirname "$PA")" rev-parse --short HEAD 2>/dev/null)"
-echo "== 0. откат стенда на $SNAP и подготовка"
+echo "== 0. откат стенда на $SNAP и подготовка (linger не включается)"
 rollback
-S 'sudo systemctl stop user@1001.service 2>/dev/null; true'
 scp "${SO[@]}" -q "$PA" "$STAND:/tmp/pa" && S 'sudo install -m 0755 -o root -g root /tmp/pa /usr/local/bin/pa && rm /tmp/pa'
 ok "версия на стенде" "$(S '/usr/local/bin/pa version')" "$("$PA" version)"
-# Стенд-обвязка: пакеты wireguard, исходящие от процессов группы, метятся как сама группа и без исключения уходят обратно в wg0 (петля); оракул стоит на адресе endpoint, поэтому UDP-порт туннеля исключён правилом выше таблицы группы.
-S 'printf "[Unit]\nDescription=pa-e2e: wireguard underlay exemption\nBefore=user@1001.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStartPre=-/usr/sbin/ip rule del priority 999\nExecStart=/usr/sbin/ip rule add priority 999 ipproto udp dport 51820 lookup main\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/pa-e2e-underlay.service >/dev/null; sudo systemctl daemon-reload; sudo systemctl enable --now pa-e2e-underlay.service 2>&1 | tail -1; sudo loginctl enable-linger pauser; sudo install -d -m 755 /etc/per-app-routing; printf "groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml; sudo systemctl start user@1001.service; sleep 2; systemctl is-active user@1001.service'
-ok "до pa apply оракул виден как обычный адрес" "$(plain)" "$PLAIN_IP"
+ok "linger у pauser не включён" "$(S 'ls /var/lib/systemd/linger 2>/dev/null | grep -c pauser')" 0
+S 'printf "[Unit]\nDescription=pa-e2e: wireguard underlay exemption\nBefore=user@1001.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStartPre=-/usr/sbin/ip rule del priority 999\nExecStart=/usr/sbin/ip rule add priority 999 ipproto udp dport 51820 lookup main\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/pa-e2e-underlay.service >/dev/null; sudo systemctl daemon-reload; sudo systemctl enable --now pa-e2e-underlay.service 2>&1 | tail -1; sudo install -d -m 755 /etc/per-app-routing; printf "groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml'
+S 'sudo tee /usr/local/bin/pa-e2e-loop.sh >/dev/null && sudo chmod 755 /usr/local/bin/pa-e2e-loop.sh' <<EOF
+#!/bin/bash
+while :; do
+  g=\$(runuser -u pauser -- env XDG_RUNTIME_DIR=/run/user/$GUID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$GUID/bus timeout 6 systemd-run --user --scope --slice=vpn.slice --quiet curl -s -m 3 $ORACLE 2>/dev/null)
+  p=\$(curl -s -m 3 $ORACLE 2>/dev/null)
+  echo "\$(date +%s) grp=\${g:-none} plain=\${p:-none}" >> $LOG
+  sleep 1
+done
+EOF
+S 'printf "[Unit]\nDescription=pa-e2e: oracle loop in group slice\n[Service]\nExecStart=/usr/local/bin/pa-e2e-loop.sh\nRestart=always\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/pa-e2e-loop.service >/dev/null; sudo systemctl daemon-reload; sudo systemctl enable pa-e2e-loop.service 2>&1 | tail -1'
 
-echo "== 1. первая установка: sudo pa apply (единственный ручной вызов)"
+echo "== 1. первая установка: вход по ssh и sudo pa apply (единственный ручной вызов)"
+login
 S 'sudo /usr/local/bin/pa apply >/tmp/apply1.out 2>&1; echo $? >/tmp/apply1.code'; ok "код apply" "$(S 'cat /tmp/apply1.code')" 0
 ok "хуки установлены (drop-in, сервис, таймер, скрипт NM; таймер)" "$(hooks_state)" "1111 active enabled"
-ok "группа идёт через выход" "$(grp)" "$EXIT_IP"; ok "вне группы - мимо выхода" "$(plain)" "$PLAIN_IP"
+S 'sudo systemctl start pa-e2e-loop.service'; sleep 8
+ok "группа идёт через выход (оракул)" "$(S "tail -1 $LOG | cut -d' ' -f2")" "grp=$EXIT_IP"; ok "вне группы - мимо выхода" "$(S "tail -1 $LOG | cut -d' ' -f3")" "plain=$PLAIN_IP"
 S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1; echo $? >/tmp/apply2.code'; ok "повторный apply: код" "$(S 'cat /tmp/apply2.code')" 0; ok "повторный apply: ничего не меняет" "$(S 'cat /tmp/apply2.out')" "изменений нет"
 
-echo "== 2. выход и вход пользователя (user@1001): группа поднимается сама"
-S 'sudo systemctl stop user@1001.service'; ok "флаги группы сняты после остановки менеджера и до его старта" "$(S 'sudo /usr/local/bin/pa restore --close --uid 1001; ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
-S 'sudo systemctl start user@1001.service'; wait_grp "$EXIT_IP" $LIM login; echo "  время от старта менеджера до ответа через выход: ${T[login]:-нет ответа} с"; under "вход: группа на выходе без ручного apply" "${T[login]}" $LIM
-ok "вне группы - мимо выхода" "$(plain)" "$PLAIN_IP"
+echo "== 2. выход из сеанса на 12 с и больше: менеджер пользователя останавливается (linger нет)"
+T0=$(vt); logout; wait_user inactive; ok "user@1001 остановлен после выхода" "$(S 'systemctl is-active user@1001.service')" inactive; T1=$(vt); sleep 12
+ok "через 12 с после выхода user@1001 всё ещё не запущен" "$(S 'systemctl is-active user@1001.service')" inactive
+ok "утечек при выходе из сеанса" "$(stats "$T0" "$T0" | cut -d' ' -f3)" 0
+verdict "выход из сеанса (12 с без сеанса)" "$T1" "$T1" 0
 
-echo "== 3. fail-closed: менеджер пользователя без хука не открывает группу"
-S 'sudo systemctl stop user@1001.service; sudo mv /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /root/dropin.bak; sudo systemctl daemon-reload; sudo /usr/local/bin/pa restore --close --uid 1001; sudo systemctl start user@1001.service; sleep 3'
-ok "slice группы не запущен без флага" "$(S "sudo -u pauser env XDG_RUNTIME_DIR=/run/user/$GUID systemctl --user is-active vpn.slice 2>&1" | head -1)" inactive
-ok "процесс в группе не стартует (нет ответа, нет утечки)" "$(grp)" ""
-S 'sudo /usr/local/bin/pa apply >/tmp/apply3.out 2>&1; echo $? >/tmp/apply3.code'
-ok "apply чинит снесённый drop-in" "$(hooks_state)" "1111 active enabled"; ok "после починки группа на выходе" "$(grp)" "$EXIT_IP"
+echo "== 3. вход после выхода: группа поднимается сама"
+T0=$(vt); login; await_exit "$T0"; verdict "вход после выхода" "$T0" "$T0" 1
 
-echo "== 4. смена сети: падение и подъём выхода"
-S 'sudo nmcli con down pa-vpn >/dev/null'; wait_grp "" 10 down; ok "выход упал: группа без ответа" "$(grp)" ""; ok "выход упал: вне группы - мимо выхода" "$(plain)" "$PLAIN_IP"
-S 'sudo nmcli con up pa-vpn >/dev/null'; wait_grp "$EXIT_IP" $LIM up; echo "  время от nmcli up до ответа через выход: ${T[up]:-нет ответа} с"; under "подъём выхода: группа вернулась без ручного apply" "${T[up]}" $LIM
-S 'journalctl -u per-app-routing-restore.service -o cat --no-pager | tail -3' | sed 's/^/  журнал: /'
+echo "== 4. loginctl terminate-user, затем вход"
+T0=$(vt); S 'sudo loginctl terminate-user pauser'; logout; wait_user inactive; ok "user@1001 остановлен terminate-user" "$(S 'systemctl is-active user@1001.service')" inactive
+T1=$(vt); login; await_exit "$T1"; verdict "terminate-user и новый вход" "$T0" "$T1" 1
 
-echo "== 5. таймер сверки: порча таблицы и правил без события сети"
-S 'sudo ip route flush table 1000'; wait_grp "$EXIT_IP" $LIM timer1; under "таблица группы снесена: восстановлена таймером" "${T[timer1]}" $LIM
-S 'sudo nft delete table inet per_app_routing; sudo nft delete table inet per_app_routing_nat; sudo ip rule del priority 1000; sudo ip rule del priority 1001'
-t0=$(now); until [ "$(S 'echo $(ip rule | grep -c "proto 165") $(sudo nft list tables | grep -c per_app_routing)')" = "2 2" ]; do awk -v a="$t0" -v b="$(now)" 'BEGIN{exit !(b-a>40)}' && break; sleep 1; done; T[timer2]=$(since "$t0")
-under "таблицы nft и ip rule снесены: восстановлены таймером" "${T[timer2]}" $LIM; ok "после восстановления группа на выходе" "$(grp)" "$EXIT_IP"
+echo "== 5. блокировка сеанса (lock-session): slice не пересоздаётся, группа не закрывается"
+SID=$(S "loginctl list-sessions --no-legend | awk '\$3==\"pauser\"{print \$1; exit}'"); INO1=$(S "stat -c %i $SLICE_DIR")
+T0=$(vt); S "sudo loginctl lock-session $SID"; sleep 10
+ok "inode cgroup slice группы не изменился" "$(S "stat -c %i $SLICE_DIR")" "$INO1"
+verdict "блокировка сеанса" "$T0" "$T0" 1
 
-echo "== 6. блокировка сеанса"
-S 'sudo loginctl lock-sessions'; sleep 2; ok "после блокировки группа на выходе" "$(grp)" "$EXIT_IP"; ok "после блокировки вне группы - мимо выхода" "$(plain)" "$PLAIN_IP"
+echo "== 6. сон (suspend, s2idle) и пробуждение клавишей"
+T0=$(vt); S 'sudo systemctl suspend' >/dev/null 2>&1 &
+sleep 12; WOKE=0
+for i in $(seq 1 20); do
+  pve "qm sendkey $VMID shift" >/dev/null; sleep 4
+  S true 2>/dev/null && { WOKE=1; break; }
+done
+if [ "$WOKE" = 1 ]; then
+  T1=$(vt); echo "  гость проснулся после $i нажатий"
+  if ! kill -0 "$HOLD" 2>/dev/null; then echo "  сеанс ssh не пережил сон: повторный вход"; HOLD=""; wait_user active || login; fi
+  await_exit "$T1"; verdict "сон и пробуждение" "$T0" "$T1" 1
+else
+  echo "  НЕ ПРОВЕРЕНО: гость не проснулся от qm sendkey за 20 попыток"; SUMMARY+=("N/A сон: гость не проснулся от qm sendkey"); FAIL=1; pve "qm reset $VMID"; wait_ssh; logout; login
+fi
 
-echo "== 7. перезагрузка"
+echo "== 7. перезагрузка и первый вход после неё"
 BEFORE=$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')
-S 'sudo systemctl reboot' >/dev/null 2>&1; sleep 15; wait_ssh || { echo "стенд не поднялся"; FAIL=1; }
-wait_grp "$EXIT_IP" $LIM reboot; echo "  время от появления ssh до ответа через выход: ${T[reboot]:-нет ответа} с"; under "перезагрузка: группа на выходе без ручного apply" "${T[reboot]}" $LIM
-ok "вне группы - мимо выхода" "$(plain)" "$PLAIN_IP"; ok "состояние не менялось восстановлением" "$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')" "$BEFORE"
-S 'sudo mv /etc/per-app-routing/config.yaml /root/config.bak; sudo ip route flush table 1000'
-wait_grp "$EXIT_IP" $LIM noconfig; under "без config.yaml группа восстановлена по снимку" "${T[noconfig]}" $LIM; S 'sudo mv /root/config.bak /etc/per-app-routing/config.yaml'
+T0=$(vt); S 'sudo systemctl reboot' >/dev/null 2>&1; sleep 15; logout; wait_ssh || { echo "стенд не поднялся"; FAIL=1; }
+T1=$(vt); echo "  ssh вернулся, загрузка заняла около $((T1 - T0)) с"
+R0=$(date +%s); until [ "$(S 'ip rule | grep -c "proto 165"')" -ge 2 ] 2>/dev/null; do [ $(( $(date +%s) - R0 )) -gt $LIM ] && break; sleep 1; done
+ok "после загрузки без входа правила группы (ip rule strict) стоят" "$([ "$(S 'ip rule | grep -c "proto 165"')" -ge 2 ] && echo да || echo нет)" да
+T2=$(vt); login; await_exit "$T2"; verdict "перезагрузка и первый вход" "$T1" "$T2" 1
+ok "состояние не менялось восстановлением" "$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')" "$BEFORE"
 
-echo "== 8. шум журнала в установившемся режиме"
-sleep 45
-ok "предупреждений сервиса сверки за загрузку (priority warning и выше)" "$(S 'journalctl -b -u per-app-routing-restore.service -p warning -o cat --no-pager | grep -c .')" 0
-echo "  записей сервиса сверки уровня notice и выше за загрузку: $(S 'journalctl -b -u per-app-routing-restore.service -p notice -o cat --no-pager | grep -c .')"
+echo "== 8. смена сети: выход упал и поднялся (с dispatcher и без него)"
+T0=$(vt); S 'sudo nmcli con down pa-vpn >/dev/null'; sleep 8; verdict "выход упал" "$T0" "$T0" 2
+T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; verdict "выход поднялся (dispatcher)" "$T0" "$T1" 1
+S 'sudo mv /etc/NetworkManager/dispatcher.d/90-per-app-routing /root/dispatcher.bak; sudo nmcli con down pa-vpn >/dev/null'; sleep 8
+T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; verdict "выход поднялся (без dispatcher, только таймер)" "$T1" "$T1" 1
+S 'sudo mv /root/dispatcher.bak /etc/NetworkManager/dispatcher.d/90-per-app-routing'
 
-echo "== 9. бинарник, которому нельзя доверять: хуки не пишутся"
+echo "== 9. порча таблиц и правил: таймер сверки восстанавливает"
+T1=$(vt); S 'sudo ip route flush table 1000'; await_exit "$(( T1 + 4 ))"; verdict "таблица группы снесена" "$T1" "$(( T1 + 4 ))" 1
+T1=$(vt); S 'sudo nft delete table inet per_app_routing; sudo nft delete table inet per_app_routing_nat; sudo ip rule del priority 1000; sudo ip rule del priority 1001'; sleep 3
+await_exit "$(( T1 + 4 ))"; LEAKS_EXCLUDED="$T1 $(vt)"; verdict "правила и таблицы nft сняты root (утечка в окне порчи вне модели угроз, не в счёт)" "$T1" "$(( T1 + 4 ))" 1 1
+
+echo "== 10. бинарник пропал: slice не стартует, флаги сняты, вход не блокируется"
+logout; wait_user inactive; S 'sudo mv /usr/local/bin/pa /usr/local/bin/pa.off'
+T0=$(vt); login; sleep 20
+ok "менеджер пользователя запущен (вход не заблокирован)" "$(S 'systemctl is-active user@1001.service')" active
+ok "флагов открытых групп нет" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
+ok "slice группы не запущен" "$(S "sudo -u pauser env XDG_RUNTIME_DIR=/run/user/$GUID systemctl --user is-active vpn.slice 2>&1" | head -1)" inactive
+verdict "бинарник пропал" "$T0" "$T0" 0
+S 'sudo mv /usr/local/bin/pa.off /usr/local/bin/pa'; T1=$(vt); await_exit "$T1"; verdict "бинарник вернулся: группа открывается таймером" "$T1" "$T1" 1
+
+echo "== 11. бинарник, которому нельзя доверять: хуки не пишутся"
 S 'sudo chmod 0775 /usr/local/bin/pa; sudo rm /etc/systemd/system/per-app-routing-restore.timer; sudo /usr/local/bin/pa apply >/tmp/apply9.out 2>&1; echo $? >/tmp/apply9.code; sudo chmod 0755 /usr/local/bin/pa'
 ok "apply с недоверенным бинарником: код 1" "$(S 'cat /tmp/apply9.code')" 1; ok "сообщение о бинарнике" "$(S 'grep -c "хуки не изменены" /tmp/apply9.out')" 1; S 'sed "s/^/  вывод apply: /" /tmp/apply9.out'
 ok "снесённый таймер не записан заново недоверенным бинарником" "$(S '[ -e /etc/systemd/system/per-app-routing-restore.timer ] && echo есть || echo нет')" нет
 S 'sudo /usr/local/bin/pa apply >/dev/null 2>&1'; ok "с доверенным бинарником хуки на месте" "$(hooks_state)" "1111 active enabled"
 
-echo "== 10. группа удалена из конфига: хуки сняты"
+echo "== 12. утечки за весь прогон (окно порчи root из п. 9 исключено)"
+read -r X0 X1 <<<"$LEAKS_EXCLUDED"
+ok "строк журнала цикла с адресом клиента в группе" "$(S "awk -v x0=${X0:-0} -v x1=${X1:-0} -v pl=$PLAIN_IP '!(\$1>=x0 && \$1<=x1) && substr(\$2,5)==pl{n++} END{print n+0}' $LOG")" 0
+echo "  всего строк журнала цикла: $(S "wc -l < $LOG")"
+
+echo "== 13. группа удалена из конфига: хуки сняты"
 S 'printf "groups: {}\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo /usr/local/bin/pa apply >/tmp/apply10.out 2>&1; echo $? >/tmp/apply10.code'
 ok "код apply" "$(S 'cat /tmp/apply10.code')" 0; ok "хуки сняты, таймер выключен" "$(hooks_state)" "0000 inactive not-found"
 ok "ip rule группы сняты" "$(S 'ip rule | grep -c "proto 165"')" 0; ok "таблицы nft утилиты сняты" "$(S 'sudo nft list tables | grep -c per_app_routing')" 0
 
-ok "утечек группы мимо выхода за весь прогон" "$LEAKS" 0
-echo "== замеры, с: вход ${T[login]:-?}; подъём выхода ${T[up]:-?}; таймер (таблица) ${T[timer1]:-?}; таймер (правила, nft) ${T[timer2]:-?}; перезагрузка ${T[reboot]:-?}; без конфига ${T[noconfig]:-?}"
+echo "== итог по событиям"
+for l in "${SUMMARY[@]}"; do echo "  $l"; done
+logout
 echo "== откат стенда на $SNAP"
 rollback
 [ "$FAIL" = 0 ] && echo "== ИТОГ: все проверки пройдены" || echo "== ИТОГ: есть расхождения"

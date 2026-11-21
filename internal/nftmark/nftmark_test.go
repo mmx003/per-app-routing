@@ -175,10 +175,7 @@ func TestChildrenListsOnlyDirectoriesAsInodes(t *testing.T) {
 	}
 }
 
-func TestIsGuardDistinguishesGuardComment(t *testing.T) {
-	if !IsGuard(GuardPrefix+"vpn") || IsGuard("vpn") {
-		t.Fatal("IsGuard путает страж и группу")
-	}
+func TestLoadedIDsReadsGuardUnderItsComment(t *testing.T) {
 	if got := LoadedIDs([]*nftables.Rule{{Exprs: GuardExprs(3, 99, []uint64{1}, 7), UserData: userdata.AppendString(nil, userdata.TypeComment, GuardPrefix+"vpn")}}); got[GuardPrefix+"vpn"] != 99 {
 		t.Fatalf("страж читается как %v, want guard:vpn=99 (id родителя)", got)
 	}

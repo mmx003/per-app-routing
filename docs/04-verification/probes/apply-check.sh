@@ -60,7 +60,7 @@ cnt() { C=$(O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{
 val() { echo "$C" | tr ' ' '\n' | grep "^$1=" | cut -d= -f2; }
 png() { local out; out=$("$@" 2>&1); [ $? = 0 ] && echo "ответ есть" || echo "нет ответа: $(echo "$out" | grep -m1 -i -E 'unreach|prohibit|filtered|denied|loss' | sed 's/^ *//')"; }
 grp() { sh -c 'echo $$ > "$0/cgroup.procs"; shift; exec "$@"' "$SYS/probe-test" x nsenter --net=/run/netns/patest "$@"; }
-apply() { T "$AP" apply "$CFG" "$ST" "$@"; local c=$?; echo "  код apply: $c"; return $c; }
+EX=$D/exits; mkdir -p "$D/dispatcher.d"; apply() { printf '%s\n' "$@" > "$EX"; T "$AP" -config "$CFG" -state "$ST" -run "$D/run" -system "$D/system" -dispatcher "$D/dispatcher.d" -exits "$EX" -nosystem apply; local c=$?; echo "  код apply: $c"; return $c; }
 snap() { { T ip rule show; T ip -6 rule show; T nft -a list table inet per_app_routing; T nft -a list table inet per_app_routing_nat; T ip route show table all; T ip -6 route show table all; stat -c '%Y %n' "$UNIT"; } 2>&1; }
 
 printf 'groups:\n  probe:\n    user: %s\n    exit: Probe\n' "$TU" > "$CFG"; chmod 600 "$CFG"

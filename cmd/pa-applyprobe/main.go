@@ -1,9 +1,12 @@
-// Команда pa-applyprobe - проба pa apply и pa restore: тот же apply.Run и apply.Restore, но пути из аргументов и выходы заданы без NetworkManager (нужен root).
+// Команда pa-applyprobe - проба pa apply и pa restore: тот же apply.Run и apply.Restore, но пути и выходы заданы флагами, без NetworkManager (нужен root).
 package main
 
 import (
+	"bufio"
 	"context"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,14 +17,30 @@ import (
 	"per-app-routing/internal/userunit"
 )
 
-const usage = "использование: pa-applyprobe apply|restore [--uid N] <конфиг> <каталог состояния> [<соединение>=<интерфейс>...]"
+const usage = "использование: pa-applyprobe [-config Ф] [-state К] [-run К] [-system К] [-dispatcher К] [-exe П] [-exits Ф] [-nosystem] apply | restore [--uid N | --trigger ДЕЙСТВИЕ]"
 
-type staticExits map[string]string
+// fileExits - выходы из файла строк <соединение>=<интерфейс>, читается при каждом вопросе: правкой файла проба опускает и поднимает выход; соединение без интерфейса и отсутствующее в файле не активны.
+type fileExits string
 
-func (s staticExits) Resolve(_ context.Context, names []string) (map[string]nm.Exit, error) {
+func (f fileExits) Resolve(_ context.Context, names []string) (map[string]nm.Exit, error) {
+	have := map[string]string{}
+	fh, err := os.Open(string(f))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = fh.Close() }()
+	sc := bufio.NewScanner(fh)
+	for sc.Scan() {
+		if name, iface, ok := strings.Cut(strings.TrimSpace(sc.Text()), "="); ok {
+			have[name] = iface
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
 	out := make(map[string]nm.Exit, len(names))
 	for _, n := range names {
-		if iface := s[n]; iface != "" {
+		if iface := have[n]; iface != "" {
 			out[n] = nm.Exit{Active: true, Iface: iface}
 		} else {
 			out[n] = nm.Exit{}
@@ -30,22 +49,7 @@ func (s staticExits) Resolve(_ context.Context, names []string) (map[string]nm.E
 	return out, nil
 }
 
-// parseExits разбирает соединение=интерфейс; соединение без интерфейса считается неактивным.
-func parseExits(args []string) staticExits {
-	out := staticExits{}
-	for _, a := range args {
-		name, iface, _ := strings.Cut(a, "=")
-		out[name] = iface
-	}
-	return out
-}
-
-// sibling - каталог рядом с каталогом состояния: хуки пробы пишутся туда, а не в /etc хоста.
-func sibling(stateDir, name string) string {
-	return filepath.Join(filepath.Dir(filepath.Clean(stateDir)), name)
-}
-
-// noSystem - менеджер системы, который ничего не делает: проба не трогает юниты хоста.
+// noSystem - менеджер системы, который ничего не делает: проба с -nosystem не трогает юниты хоста.
 type noSystem struct{}
 
 func (noSystem) Dial(context.Context) (apply.Manager, error) { return noManager{}, nil }
@@ -63,37 +67,53 @@ func (noManager) Stop(context.Context, string) error    { return nil }
 func (noManager) Enqueue(context.Context, string) error { return nil }
 func (noManager) Close()                                {}
 
-func main() {
-	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2)
+func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
+
+func run(args []string, stderr io.Writer) int {
+	p := apply.DefaultPaths()
+	p.SystemDir = "/run/systemd/system"
+	fs := flag.NewFlagSet("pa-applyprobe", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&p.Config, "config", p.Config, "")
+	fs.StringVar(&p.StateDir, "state", p.StateDir, "")
+	fs.StringVar(&p.RunDir, "run", p.RunDir, "")
+	fs.StringVar(&p.SystemDir, "system", p.SystemDir, "")
+	fs.StringVar(&p.DispatcherDir, "dispatcher", p.DispatcherDir, "")
+	exe := fs.String("exe", "", "")
+	exits := fs.String("exits", "", "")
+	noSys := fs.Bool("nosystem", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() == 0 || *exits == "" {
+		_, _ = fmt.Fprintln(stderr, usage)
+		return 2
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	mode := apply.Mode{}
-	if cmd == "restore" && args[0] == "--uid" && len(args) >= 4 {
-		n, err := strconv.ParseUint(args[1], 10, 32)
+	d := apply.Live(fileExits(*exits))
+	if *exe != "" {
+		real, err := filepath.EvalSymlinks(*exe)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, usage)
-			os.Exit(2)
+			_, _ = fmt.Fprintln(stderr, err)
+			return 2
+		}
+		d.Exe = func() (string, error) { return real, nil }
+	}
+	if *noSys {
+		d.System, d.TrustPath = noSystem{}, func(string) error { return nil }
+	}
+	cmd, rest := fs.Arg(0), fs.Args()[1:]
+	switch {
+	case cmd == "apply" && len(rest) == 0:
+		return apply.Run(context.Background(), d, p, apply.Mode{})
+	case cmd == "restore" && len(rest) == 0:
+		return apply.Restore(context.Background(), d, p, apply.Mode{})
+	case cmd == "restore" && len(rest) == 2 && rest[0] == "--uid":
+		n, err := strconv.ParseUint(rest[1], 10, 32)
+		if err != nil {
+			break
 		}
 		u := uint32(n)
-		mode.UID, args = &u, args[2:]
+		return apply.Restore(context.Background(), d, p, apply.Mode{UID: &u})
+	case cmd == "restore" && len(rest) == 2 && rest[0] == "--trigger":
+		return apply.Trigger(context.Background(), d, p, rest[1])
 	}
-	if cmd != "apply" && cmd != "restore" || len(args) < 2 {
-		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2)
-	}
-	p := apply.DefaultPaths()
-	p.Config, p.StateDir = args[0], args[1]
-	d := apply.Live(parseExits(args[2:]))
-	p.SystemDir, p.DispatcherDir, p.RunDir = sibling(p.StateDir, "system"), sibling(p.StateDir, "dispatcher.d"), sibling(p.StateDir, "run")
-	if err := os.MkdirAll(p.DispatcherDir, 0o755); err != nil { // #nosec G301 -- каталог пробы
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	d.System, d.TrustPath = noSystem{}, func(string) error { return nil }
-	if cmd == "restore" {
-		os.Exit(apply.Restore(context.Background(), d, p, mode))
-	}
-	os.Exit(apply.Run(context.Background(), d, p, mode))
+	_, _ = fmt.Fprintln(stderr, usage)
+	return 2
 }

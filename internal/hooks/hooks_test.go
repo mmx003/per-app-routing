@@ -8,18 +8,36 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"per-app-routing/internal/marker"
+	"per-app-routing/internal/userunit"
 )
 
 const exe = "/usr/local/bin/pa"
 
 func TestDropInHasMarkerAndDashPlusExecsWithAbsolutePath(t *testing.T) {
 	want := "# per-app-routing: drop-in user@1001.service; файл ведёт утилита\n[Service]\n" +
-		"ExecStartPre=-+/usr/local/bin/pa restore --close --uid 1001\nExecStartPost=-+/usr/local/bin/pa restore --uid 1001\n"
+		"ExecStartPre=-+rm -rf -- /run/per-app-routing/open/1001\nExecStartPost=-+/usr/local/bin/pa restore --uid 1001\n"
 	if got := string(DropIn(exe, 1001)); got != want {
 		t.Fatalf("DropIn =\n%s\nwant\n%s", got, want)
 	}
 	if !IsOwn(DropIn(exe, 1)) {
 		t.Fatal("drop-in без маркера")
+	}
+}
+
+// Флаги прошлого экземпляра user@ снимает сам systemd командой rm, а не утилита: удалённый или недоступный бинарник (префикс "-" прячет сбой) не должен оставлять slice открытым по старому флагу.
+func TestDropInClosesFlagsWithoutTheBinary(t *testing.T) {
+	got := string(DropIn("/нет/такого/pa", 1001))
+	pre, _, _ := strings.Cut(strings.SplitN(got, "ExecStartPre=", 2)[1], "\n")
+	if pre != "-+rm -rf -- "+userunit.FlagUserDir(1001) {
+		t.Fatalf("ExecStartPre = %q", pre)
+	}
+	if strings.Count(got, "/нет/такого/pa") != 1 || !strings.Contains(got, "ExecStartPost=-+/нет/такого/pa restore --uid 1001\n") {
+		t.Fatalf("бинарник утилиты вне ExecStartPost:\n%s", got)
+	}
+	if !strings.Contains(got, "ExecStartPre=-+") || strings.Index(got, "ExecStartPre=") > strings.Index(got, "ExecStartPost=") {
+		t.Fatalf("ExecStartPre без \"-\" и \"+\" или после ExecStartPost:\n%s", got)
 	}
 }
 
@@ -65,14 +83,14 @@ func TestServiceIsOneshotQuietAndUnlimitedStarts(t *testing.T) {
 
 func TestIsOwn(t *testing.T) {
 	for in, want := range map[string]bool{
-		"":                       false,
-		"[Unit]\n":               false,
-		Marker + "x\n":           true,
-		"#!/bin/sh\n" + Marker:   true,
-		"#!/bin/sh\nexec x\n":    false,
-		"\n" + Marker:            false,
-		"#!/bin/sh\n":            false,
-		"#!/bin/sh\n\n" + Marker: false,
+		"":                              false,
+		"[Unit]\n":                      false,
+		marker.Prefix + "x\n":           true,
+		"#!/bin/sh\n" + marker.Prefix:   true,
+		"#!/bin/sh\nexec x\n":           false,
+		"\n" + marker.Prefix:            false,
+		"#!/bin/sh\n":                   false,
+		"#!/bin/sh\n\n" + marker.Prefix: false,
 	} {
 		if got := IsOwn([]byte(in)); got != want {
 			t.Errorf("IsOwn(%q) = %v, want %v", in, got, want)
@@ -91,7 +109,7 @@ func TestSafePath(t *testing.T) {
 func TestPutWritesOnlyWhenDifferentAndKeepsForeign(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sub", "f")
-	body := []byte(Marker + "x\n")
+	body := []byte(marker.Prefix + "x\n")
 	if ch, err := Put(p, body, 0o644); err != nil || !ch {
 		t.Fatalf("первая запись: %v, %v", ch, err)
 	}
@@ -103,10 +121,10 @@ func TestPutWritesOnlyWhenDifferentAndKeepsForeign(t *testing.T) {
 	if !os.SameFile(st1, st2) {
 		t.Fatal("файл переписан без изменений")
 	}
-	if ch, err := Put(p, []byte(Marker+"y\n"), 0o644); err != nil || !ch {
+	if ch, err := Put(p, []byte(marker.Prefix+"y\n"), 0o644); err != nil || !ch {
 		t.Fatalf("другое содержимое: %v, %v", ch, err)
 	}
-	if ch, err := Put(p, []byte(Marker+"y\n"), 0o755); err != nil || !ch {
+	if ch, err := Put(p, []byte(marker.Prefix+"y\n"), 0o755); err != nil || !ch {
 		t.Fatalf("другие права: %v, %v, want перезапись", ch, err)
 	}
 	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o755 {
@@ -120,7 +138,7 @@ func TestForeignFilesAreNeitherWrittenNorRemoved(t *testing.T) {
 	empty := filepath.Join(dir, "empty")
 	target := filepath.Join(dir, "target")
 	link := filepath.Join(dir, "link")
-	for p, b := range map[string]string{foreign: "[Service]\n", empty: "", target: Marker + "чужая цель\n"} {
+	for p, b := range map[string]string{foreign: "[Service]\n", empty: "", target: marker.Prefix + "чужая цель\n"} {
 		if err := os.WriteFile(p, []byte(b), 0o644); err != nil { // #nosec G306 -- временный каталог теста
 			t.Fatal(err)
 		}
@@ -130,7 +148,7 @@ func TestForeignFilesAreNeitherWrittenNorRemoved(t *testing.T) {
 	}
 	for _, p := range []string{foreign, empty, link} {
 		before, _ := os.ReadFile(p) // #nosec G304 -- временный каталог теста
-		if _, err := Put(p, []byte(Marker+"x\n"), 0o644); !errors.Is(err, ErrForeign) {
+		if _, err := Put(p, []byte(marker.Prefix+"x\n"), 0o644); !errors.Is(err, ErrForeign) {
 			t.Errorf("Put(%s) = %v, want ErrForeign", filepath.Base(p), err)
 		}
 		if _, err := Remove(p); !errors.Is(err, ErrForeign) {
@@ -144,7 +162,7 @@ func TestForeignFilesAreNeitherWrittenNorRemoved(t *testing.T) {
 	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("симлинк заменён: %v, %v", fi, err)
 	}
-	if b, _ := os.ReadFile(target); string(b) != Marker+"чужая цель\n" { // #nosec G304 -- временный каталог теста
+	if b, _ := os.ReadFile(target); string(b) != marker.Prefix+"чужая цель\n" { // #nosec G304 -- временный каталог теста
 		t.Fatalf("цель симлинка изменена: %q", b)
 	}
 }
@@ -154,7 +172,7 @@ func TestRemoveDeletesOwnAndToleratesMissing(t *testing.T) {
 	if ch, err := Remove(p); err != nil || ch {
 		t.Fatalf("нет файла: %v, %v", ch, err)
 	}
-	if _, err := Put(p, []byte(Marker+"x\n"), 0o644); err != nil {
+	if _, err := Put(p, []byte(marker.Prefix+"x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if ch, err := Remove(p); err != nil || !ch {

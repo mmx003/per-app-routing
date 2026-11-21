@@ -88,9 +88,6 @@ type Guard struct {
 	Mark   uint32
 }
 
-// IsGuard сообщает, что имя в Loaded - правило-страж, а не правило группы.
-func IsGuard(name string) bool { return strings.HasPrefix(name, GuardPrefix) }
-
 // Children - id (inode) дочерних cgroup каталога parent относительно root.
 func Children(root, parent string) ([]uint64, error) {
 	ents, err := os.ReadDir(filepath.Join(root, parent))
