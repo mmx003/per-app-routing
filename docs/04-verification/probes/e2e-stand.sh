@@ -19,6 +19,8 @@ rollback() { pve "qm rollback $VMID $SNAP"; pve "qm status $VMID" | grep -q runn
 # сеанс пользователя - настоящий вход по ssh с терминалом, без keepalive: держится, пока жив клиент
 login() { ssh -n -tt -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=0 pauser@${STAND#*@} 'exec sleep 86400' >/dev/null 2>&1 & HOLD=$!; wait_user active || { echo "  НЕ ТАК: вход не поднял user@1001"; FAIL=1; }; }
 logout() { [ -n "$HOLD" ] && { kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; }; HOLD=""; }
+# underlay: порт исключения в таблице nft утилиты против ListenPort wg0 (у pa-vpn порт случайный, меняется при каждом подъёме)
+underlay() { S 'n=$(sudo nft list chain inet per_app_routing out 2>/dev/null | grep -o "udp sport [0-9]*" | cut -d" " -f3 | xargs); w=$(sudo wg show wg0 listen-port 2>/dev/null); [ -n "$w" ] && [ "$n" = "$w" ] && echo совпадает || echo "nft=[$n] wg=[$w]"'; }
 hooks_state() { S 'for f in /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /etc/systemd/system/per-app-routing-restore.service /etc/systemd/system/per-app-routing-restore.timer /etc/NetworkManager/dispatcher.d/90-per-app-routing; do [ -e $f ] && echo -n "1" || echo -n "0"; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1)"'; }
 # stats <начало окна> <начало отсчёта восстановления> [конец окна]: "EXIT отказы утечки секунды-до-первого-EXIT"
 stats() { S "awk -v t0=$1 -v tr=$2 -v t1=${3:-9999999999} -v pl=$PLAIN_IP -v ex=$EXIT_IP '\$1>=t0 && \$1<=t1 { g=substr(\$2,5); if (g==pl) L++; else if (g==ex) { E++; if (f==\"\" && \$1>=tr) f=\$1-tr } else N++ } END{printf \"%d %d %d %s\n\", E, N, L, (f==\"\"?\"-\":f)}' $LOG"; }
@@ -49,7 +51,8 @@ rollback
 scp "${SO[@]}" -q "$PA" "$STAND:/tmp/pa" && S 'sudo install -m 0755 -o root -g root /tmp/pa /usr/local/bin/pa && rm /tmp/pa'
 ok "версия на стенде" "$(S '/usr/local/bin/pa version')" "$("$PA" version)"
 ok "linger у pauser не включён" "$(S 'ls /var/lib/systemd/linger 2>/dev/null | grep -c pauser')" 0
-S 'printf "[Unit]\nDescription=pa-e2e: wireguard underlay exemption\nBefore=user@1001.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStartPre=-/usr/sbin/ip rule del priority 999\nExecStart=/usr/sbin/ip rule add priority 999 ipproto udp dport 51820 lookup main\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/pa-e2e-underlay.service >/dev/null; sudo systemctl daemon-reload; sudo systemctl enable --now pa-e2e-underlay.service 2>&1 | tail -1; sudo install -d -m 755 /etc/per-app-routing; printf "groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml'
+ok "стендового исключения underlay нет (ip rule вне утилиты)" "$(S 'ip rule | grep -vc -E "^(0|32766|32767):"')" 0
+S 'sudo install -d -m 755 /etc/per-app-routing; printf "groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml'
 S 'sudo tee /usr/local/bin/pa-e2e-loop.sh >/dev/null && sudo chmod 755 /usr/local/bin/pa-e2e-loop.sh' <<EOF
 #!/bin/bash
 while :; do
@@ -65,6 +68,7 @@ echo "== 1. первая установка: вход по ssh и sudo pa apply 
 login
 S 'sudo /usr/local/bin/pa apply >/tmp/apply1.out 2>&1; echo $? >/tmp/apply1.code'; ok "код apply" "$(S 'cat /tmp/apply1.code')" 0
 ok "хуки установлены (drop-in, сервис, таймер, скрипт NM; таймер)" "$(hooks_state)" "1111 active enabled"
+ok "исключение underlay WireGuard ставит утилита: udp sport = ListenPort wg0" "$(underlay)" совпадает
 S 'sudo systemctl start pa-e2e-loop.service'; sleep 8
 ok "группа идёт через выход (оракул)" "$(S "tail -1 $LOG | cut -d' ' -f2")" "grp=$EXIT_IP"; ok "вне группы - мимо выхода" "$(S "tail -1 $LOG | cut -d' ' -f3")" "plain=$PLAIN_IP"
 S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1; echo $? >/tmp/apply2.code'; ok "повторный apply: код" "$(S 'cat /tmp/apply2.code')" 0; ok "повторный apply: ничего не меняет" "$(S 'cat /tmp/apply2.out')" "изменений нет"
@@ -114,13 +118,16 @@ ok "после загрузки без входа user@1001 не запущен 
 ok "после загрузки без входа флагов открытых групп нет" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
 echo "  ip rule группы после загрузки до входа: $(S 'ip rule | grep -c "proto 165"') (restore не вошедшего пользователя правил не строит, правила появятся при входе)"
 T2=$(vt); login; await_exit "$T2"; verdict "перезагрузка и первый вход" "$T1" "$T2" 1
+ok "после перезагрузки исключение underlay = ListenPort wg0" "$(underlay)" совпадает
 ok "состояние не менялось восстановлением" "$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')" "$BEFORE"
 
 echo "== 8. смена сети: выход упал и поднялся (с dispatcher и без него)"
 T0=$(vt); S 'sudo nmcli con down pa-vpn >/dev/null'; sleep 8; verdict "выход упал" "$T0" "$T0" 2
 T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; verdict "выход поднялся (dispatcher)" "$T0" "$T1" 1
+ok "новый ListenPort после подъёма подхвачен (dispatcher)" "$(underlay)" совпадает
 S 'sudo mv /etc/NetworkManager/dispatcher.d/90-per-app-routing /root/dispatcher.bak; sudo nmcli con down pa-vpn >/dev/null'; sleep 8
 T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; verdict "выход поднялся (без dispatcher, только таймер)" "$T1" "$T1" 1
+ok "новый ListenPort после подъёма подхвачен (таймер)" "$(underlay)" совпадает
 S 'sudo mv /root/dispatcher.bak /etc/NetworkManager/dispatcher.d/90-per-app-routing'
 
 echo "== 9. порча таблиц и правил: таймер сверки восстанавливает"

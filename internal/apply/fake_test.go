@@ -46,6 +46,7 @@ type fake struct {
 	ids      map[string]uint64
 	nextID   uint64
 	marks    map[string]nftmark.LoadedRule
+	underlay []uint16
 	masq     []nftmasq.Entry
 	users    map[string]config.User
 	flags    map[string]bool // открытые флаги групп: uid/группа
@@ -245,15 +246,15 @@ func (f *fake) CgroupID(path string) (uint64, error) {
 	return 0, fmt.Errorf("cgroup %s: нет", path)
 }
 
-func (f *fake) Marks() (map[string]nftmark.LoadedRule, error) {
+func (f *fake) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
 	out := map[string]nftmark.LoadedRule{}
 	for k, v := range f.marks {
 		out[k] = v
 	}
-	return out, nil
+	return out, slices.Clone(f.underlay), nil
 }
 
-func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
+func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error {
 	if err := f.fail["SetMarks"]; err != nil {
 		return err
 	}
@@ -272,11 +273,19 @@ func (f *fake) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
 		gnames = append(gnames, g.Name)
 	}
 	f.marks = marks
+	f.underlay = nil
+	under := ""
+	if len(groups) > 0 || len(guards) > 0 {
+		f.underlay = slices.Clone(underlay)
+		if len(underlay) > 0 {
+			under = fmt.Sprintf(" underlay=%v", underlay)
+		}
+	}
 	if len(gnames) > 0 {
-		f.logf("SetMarks %s guard=%s", strings.Join(names, ","), strings.Join(gnames, ","))
+		f.logf("SetMarks %s guard=%s%s", strings.Join(names, ","), strings.Join(gnames, ","), under)
 		return nil
 	}
-	f.logf("SetMarks %s", strings.Join(names, ","))
+	f.logf("SetMarks %s%s", strings.Join(names, ","), under)
 	return nil
 }
 

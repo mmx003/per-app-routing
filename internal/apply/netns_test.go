@@ -169,7 +169,7 @@ func TestApplyInKernelNetns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	marks, err := nftmark.Loaded(c, MarkTable)
+	marks, _, err := nftmark.Loaded(c, MarkTable)
 	if err != nil || len(marks) != 3 || marks["home"].Mark != home.Mark || marks["down"].Mark != down.Mark {
 		t.Fatalf("правила меток: %+v, %v", marks, err)
 	}
@@ -217,7 +217,7 @@ func TestApplyInKernelNetns(t *testing.T) {
 	if ownRules(t, home.Mark) != 4 {
 		t.Errorf("правила оставшейся группы тронуты")
 	}
-	if marks, _ := nftmark.Loaded(c, MarkTable); len(marks) != 1 || marks["home"].Mark != home.Mark {
+	if marks, _, _ := nftmark.Loaded(c, MarkTable); len(marks) != 1 || marks["home"].Mark != home.Mark {
 		t.Errorf("правила меток после снятия: %+v", marks)
 	}
 	if masq, _ := nftmasq.Loaded(c, NATTable); len(masq) != 1 || masq[0].Group != "home" {

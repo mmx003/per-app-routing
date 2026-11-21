@@ -56,8 +56,8 @@ type Net interface {
 // NFT - nftables: правила меток и masquerade.
 type NFT interface {
 	CgroupID(path string) (uint64, error)
-	Marks() (map[string]nftmark.LoadedRule, error)
-	SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error
+	Marks() (map[string]nftmark.LoadedRule, []uint16, error)
+	SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error
 	Masq() ([]nftmasq.Entry, error)
 	SyncMasq(want []nftmasq.Entry) (bool, error)
 }
@@ -202,15 +202,15 @@ func (liveNFT) CgroupID(path string) (uint64, error) {
 	return nftmark.CgroupID(nftmark.CgroupRoot, path)
 }
 
-func (liveNFT) Marks() (map[string]nftmark.LoadedRule, error) {
+func (liveNFT) Marks() (map[string]nftmark.LoadedRule, []uint16, error) {
 	c, err := nftables.New()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return nftmark.Loaded(c, MarkTable)
 }
 
-func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
+func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard, underlay []uint16) error {
 	c, err := nftables.New()
 	if err != nil {
 		return err
@@ -218,7 +218,7 @@ func (liveNFT) SetMarks(groups []nftmark.Group, guards []nftmark.Guard) error {
 	if len(groups) == 0 && len(guards) == 0 {
 		return nftmark.Remove(c, MarkTable)
 	}
-	return nftmark.Apply(c, MarkTable, nftmark.CgroupRoot, groups, guards...)
+	return nftmark.Apply(c, MarkTable, nftmark.CgroupRoot, groups, underlay, guards...)
 }
 
 func (liveNFT) Masq() ([]nftmasq.Entry, error) {

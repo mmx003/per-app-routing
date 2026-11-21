@@ -29,7 +29,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "load":
-		if err := nftmark.Apply(c, table, nftmark.CgroupRoot, groups); err != nil {
+		if err := nftmark.Apply(c, table, nftmark.CgroupRoot, groups, nil); err != nil {
 			fail(1, "загрузка: "+err.Error())
 		}
 		fmt.Println("загружено")

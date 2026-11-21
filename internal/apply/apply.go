@@ -55,6 +55,9 @@ type run struct {
 	snap     snapshot
 	foreign  *state.Occupied
 	managers map[uint32]managerSlot
+	underlay []uint16
+	// exitsUnknown: NetworkManager не ответил - исключения underlay остаются загруженными, а не снимаются.
+	exitsUnknown bool
 }
 
 // Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
@@ -356,8 +359,15 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		if exits, err = r.d.Exits.Resolve(r.ctx, names); err != nil {
 			r.warnf("NetworkManager: %v: выходы групп считаются неактивными", err)
 			exits = map[string]nm.Exit{}
+			r.exitsUnknown = true
 		}
 	}
+	for _, e := range exits {
+		if e.Active && e.ListenPort != 0 && !slices.Contains(r.underlay, e.ListenPort) {
+			r.underlay = append(r.underlay, e.ListenPort)
+		}
+	}
+	slices.Sort(r.underlay)
 	out := make([]*group, 0, len(cfgs))
 	for _, c := range cfgs {
 		g := &group{cfg: c, path: r.d.SlicePath(c)}
@@ -510,14 +520,14 @@ func (r *run) open(groups []*group) {
 			r.fail(g, "менеджер пользователя %s: %v", g.cfg.User, err)
 			continue
 		}
-		loaded, err := r.d.NFT.Marks()
+		loaded, ports, err := r.d.NFT.Marks()
 		if err != nil {
 			r.fail(g, "правила меток: чтение: %v", err)
 			continue
 		}
 		want, _ := r.wantMarks(groups, loaded, true)
 		guard := nftmark.Guard{Name: g.cfg.Name, Parent: path.Dir(g.path), Mark: g.num.Mark}
-		if err := r.d.NFT.SetMarks(want, []nftmark.Guard{guard}); err != nil {
+		if err := r.d.NFT.SetMarks(want, []nftmark.Guard{guard}, r.wantUnderlay(ports)); err != nil {
 			r.fail(g, "страж метки: %v", err)
 			continue
 		}
@@ -690,17 +700,25 @@ func (r *run) wantMarks(groups []*group, loaded map[string]nftmark.LoadedRule, q
 	return want, ids
 }
 
+func (r *run) wantUnderlay(loaded []uint16) []uint16 {
+	if r.exitsUnknown {
+		return loaded
+	}
+	return r.underlay
+}
+
 func (r *run) marks(groups []*group) bool {
-	loaded, err := r.d.NFT.Marks()
+	loaded, ports, err := r.d.NFT.Marks()
 	if err != nil {
 		r.warnf("правила меток: чтение: %v", err)
 		return false
 	}
 	want, ids := r.wantMarks(groups, loaded, false)
-	if sameMarks(loaded, want, ids) {
+	underlay := r.wantUnderlay(ports)
+	if sameMarks(loaded, want, ids) && (len(want) == 0 || slices.Equal(ports, underlay)) {
 		return true
 	}
-	if err := r.d.NFT.SetMarks(want, nil); err != nil {
+	if err := r.d.NFT.SetMarks(want, nil, underlay); err != nil {
 		r.warnf("правила меток: %v", err)
 		return false
 	}
@@ -708,7 +726,11 @@ func (r *run) marks(groups []*group) bool {
 	for i, w := range want {
 		names[i] = w.Name
 	}
-	r.changed("правила меток обновлены: групп %d (%s)", len(want), strings.Join(names, ", "))
+	msg := fmt.Sprintf("правила меток обновлены: групп %d (%s)", len(want), strings.Join(names, ", "))
+	if len(want) > 0 && len(underlay) > 0 {
+		msg += fmt.Sprintf("; исключение underlay WireGuard: udp sport %v", underlay)
+	}
+	r.changed("%s", msg)
 	return true
 }
 

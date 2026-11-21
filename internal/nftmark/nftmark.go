@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -72,6 +73,23 @@ func MarkExprs(level uint32, id uint64, mark uint32) []expr.Any {
 		&expr.Counter{},
 		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint32(mark)},
 		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 1},
+	}
+}
+
+// UnderlayPrefix - начало комментария правила исключения underlay: "underlay:<порт>".
+const UnderlayPrefix = "underlay:"
+
+const ipprotoUDP = 17
+
+// UnderlayExprs - "meta l4proto udp udp sport <port> counter return": внешний пакет WireGuard несёт сокет процесса группы, без исключения метка вернула бы его в туннель.
+func UnderlayExprs(port uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{ipprotoUDP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictReturn},
 	}
 }
 
@@ -148,9 +166,15 @@ func guardRule(root string, g Guard) (*nftables.Rule, error) {
 	}, nil
 }
 
-// Apply атомарно заменяет содержимое таблицы inet <table> правилами меток групп и правилами-стражами.
-func Apply(c *nftables.Conn, table, root string, groups []Group, guards ...Guard) error {
-	rules := make([]*nftables.Rule, 0, len(groups)+len(guards))
+// Apply атомарно заменяет содержимое таблицы inet <table>: исключения underlay (до меток), правила меток групп и правила-стражи.
+func Apply(c *nftables.Conn, table, root string, groups []Group, underlay []uint16, guards ...Guard) error {
+	rules := make([]*nftables.Rule, 0, len(underlay)+len(groups)+len(guards))
+	for _, p := range underlay {
+		rules = append(rules, &nftables.Rule{
+			Exprs:    UnderlayExprs(p),
+			UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d", UnderlayPrefix, p)),
+		})
+	}
 	for _, g := range groups {
 		id, err := CgroupID(root, g.Path)
 		if err != nil {
@@ -193,18 +217,37 @@ type LoadedRule struct {
 	Mark uint32
 }
 
-// Loaded читает правила меток таблицы по имени группы из комментария правила; таблицы нет - пустая карта.
-func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, error) {
+// Loaded читает правила меток таблицы по имени группы из комментария правила и порты исключений underlay; таблицы нет - пусто.
+func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, []uint16, error) {
 	rules, err := nfttable.Rules(c, table, chainName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return loadedRules(rules), nil
+	return loadedRules(rules), UnderlayPorts(rules), nil
+}
+
+// UnderlayPorts - порты загруженных исключений underlay по возрастанию.
+func UnderlayPorts(rules []*nftables.Rule) []uint16 {
+	var out []uint16
+	for _, r := range rules {
+		name, ok := userdata.GetString(r.UserData, userdata.TypeComment)
+		if !ok || !strings.HasPrefix(name, UnderlayPrefix) {
+			continue
+		}
+		for _, e := range r.Exprs {
+			if x, ok := e.(*expr.Cmp); ok && x.Op == expr.CmpOpEq && len(x.Data) == 2 {
+				out = append(out, binaryutil.BigEndian.Uint16(x.Data))
+				break
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // Check сверяет загруженные правила таблицы с текущими slice групп.
 func Check(c *nftables.Conn, table, root string, groups []Group) ([]Status, error) {
-	loaded, err := Loaded(c, table)
+	loaded, _, err := Loaded(c, table)
 	if err != nil {
 		return nil, err
 	}

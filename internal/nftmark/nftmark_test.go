@@ -2,6 +2,7 @@ package nftmark
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -178,5 +179,39 @@ func TestChildrenListsOnlyDirectoriesAsInodes(t *testing.T) {
 func TestLoadedIDsReadsGuardUnderItsComment(t *testing.T) {
 	if got := LoadedIDs([]*nftables.Rule{{Exprs: GuardExprs(3, 99, []uint64{1}, 7), UserData: userdata.AppendString(nil, userdata.TypeComment, GuardPrefix+"vpn")}}); got[GuardPrefix+"vpn"] != 99 {
 		t.Fatalf("страж читается как %v, want guard:vpn=99 (id родителя)", got)
+	}
+}
+
+func TestUnderlayExprsMatchUDPSourcePortAndReturn(t *testing.T) {
+	e := UnderlayExprs(51820)
+	m, ok := e[0].(*expr.Meta)
+	if !ok || m.Key != expr.MetaKeyL4PROTO {
+		t.Fatalf("expr[0] = %#v, want meta l4proto", e[0])
+	}
+	if c := e[1].(*expr.Cmp); c.Op != expr.CmpOpEq || len(c.Data) != 1 || c.Data[0] != 17 {
+		t.Errorf("l4proto = %#v, want udp", c)
+	}
+	p := e[2].(*expr.Payload)
+	if p.Base != expr.PayloadBaseTransportHeader || p.Offset != 0 || p.Len != 2 {
+		t.Errorf("payload = %#v, want th 0 2 (sport)", p)
+	}
+	if c := e[3].(*expr.Cmp); binaryutil.BigEndian.Uint16(c.Data) != 51820 {
+		t.Errorf("порт = %d, want 51820 в сетевом порядке", binaryutil.BigEndian.Uint16(c.Data))
+	}
+	if v := e[len(e)-1].(*expr.Verdict); v.Kind != expr.VerdictReturn {
+		t.Errorf("вердикт = %v, want return", v.Kind)
+	}
+}
+
+func TestUnderlayPortsOnlyFromUnderlayRules(t *testing.T) {
+	under := func(p uint16) *nftables.Rule {
+		return &nftables.Rule{Exprs: UnderlayExprs(p), UserData: userdata.AppendString(nil, userdata.TypeComment, fmt.Sprintf("%s%d", UnderlayPrefix, p))}
+	}
+	rules := []*nftables.Rule{under(58575), rule("vpn", 11), under(51820)}
+	if got := UnderlayPorts(rules); !slices.Equal(got, []uint16{51820, 58575}) {
+		t.Errorf("UnderlayPorts = %v, want [51820 58575]", got)
+	}
+	if got := LoadedIDs(rules); len(got) != 1 || got["vpn"] != 11 {
+		t.Errorf("LoadedIDs = %v, want только vpn", got)
 	}
 }

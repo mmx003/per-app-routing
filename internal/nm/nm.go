@@ -15,7 +15,9 @@ const (
 	ifManager  = "org.freedesktop.NetworkManager"
 	ifActive   = "org.freedesktop.NetworkManager.Connection.Active"
 	ifDevice   = "org.freedesktop.NetworkManager.Device"
-	stateUp    = 2 // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+	ifWG       = "org.freedesktop.NetworkManager.Device.WireGuard"
+	typeWG     = 29 // NM_DEVICE_TYPE_WIREGUARD
+	stateUp    = 2  // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
 	noObject   = dbus.ObjectPath("/")
 	callLimit  = 10 * time.Second
 )
@@ -24,7 +26,9 @@ const (
 type Exit struct {
 	Active bool
 	Iface  string // устройство, по которому идёт трафик соединения
-	Err    error  // выход нельзя определить однозначно
+	// ListenPort - порт UDP туннеля, когда устройство выхода - WireGuard; 0 - не WireGuard.
+	ListenPort uint16
+	Err        error // выход нельзя определить однозначно
 }
 
 type activeConn struct {
@@ -42,6 +46,8 @@ type device struct {
 	Ip6     dbus.ObjectPath
 	IPIface string
 	Iface   string
+	Type    uint32
+	Port    uint16
 }
 
 func str(p map[string]dbus.Variant, k string) string {
@@ -62,7 +68,8 @@ func parseActive(p map[string]dbus.Variant) activeConn {
 }
 
 func parseDevice(path dbus.ObjectPath, p map[string]dbus.Variant) device {
-	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface")}
+	t, _ := p["DeviceType"].Value().(uint32)
+	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface"), Type: t}
 }
 
 func (d device) name() string {
@@ -73,24 +80,24 @@ func (d device) name() string {
 }
 
 // pickIface ищет устройство по совпадению конфигурации IP, а не по Devices: у VPN в Devices родительский Wi-Fi, а туннель - отдельное устройство.
-func pickIface(ac activeConn, devs []device) string {
+func pickIface(ac activeConn, devs []device) device {
 	for _, d := range devs {
 		if (ac.Ip4 != "" && ac.Ip4 != noObject && d.Ip4 == ac.Ip4) || (ac.Ip6 != "" && ac.Ip6 != noObject && d.Ip6 == ac.Ip6) {
-			if n := d.name(); n != "" {
-				return n
+			if d.name() != "" {
+				return d
 			}
 		}
 	}
 	// У VPN в Devices родительское устройство: подстановка выпустила бы группу мимо туннеля.
 	if ac.Vpn || len(ac.Devices) == 0 {
-		return ""
+		return device{}
 	}
 	for _, d := range devs {
 		if d.Path == ac.Devices[0] {
-			return d.name()
+			return d
 		}
 	}
-	return ""
+	return device{}
 }
 
 // resolve: нет активного соединения или устройства - выход не активен, два активных с одним именем - неоднозначно.
@@ -107,8 +114,8 @@ func resolve(names []string, acs []activeConn, devs []device) map[string]Exit {
 		case 0:
 			out[name] = Exit{}
 		case 1:
-			if iface := pickIface(found[0], devs); iface != "" {
-				out[name] = Exit{Active: true, Iface: iface}
+			if d := pickIface(found[0], devs); d.name() != "" {
+				out[name] = Exit{Active: true, Iface: d.name(), ListenPort: d.Port}
 			} else {
 				out[name] = Exit{}
 			}
@@ -156,7 +163,15 @@ func (Live) Resolve(ctx context.Context, names []string) (map[string]Exit, error
 		if err != nil {
 			return nil, fmt.Errorf("устройство %s: %w", p, err)
 		}
-		devs = append(devs, parseDevice(p, props))
+		d := parseDevice(p, props)
+		if d.Type == typeWG {
+			wg, err := getAll(p, ifWG)
+			if err != nil {
+				return nil, fmt.Errorf("устройство WireGuard %s: %w", p, err)
+			}
+			d.Port, _ = wg["ListenPort"].Value().(uint16)
+		}
+		devs = append(devs, d)
 	}
 	return resolve(names, acs, devs), nil
 }
