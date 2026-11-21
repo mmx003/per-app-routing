@@ -227,8 +227,8 @@ func TestUnderlaysOnlyFromWholeUnderlayRules(t *testing.T) {
 	b := Underlay{Port: 51820, Peer: netip.MustParseAddrPort("[2001:db8::7]:4500")}
 	c := Underlay{Port: 40000, Peer: netip.MustParseAddrPort("10.0.0.1:1")}
 	rules := []*nftables.Rule{under(a, UnderlayExprs(a)), rule("vpn", 11), under(b, UnderlayExprs(b)), under(c, UnderlayExprs(c)[:8])}
-	if got := Underlays(rules); !slices.Equal(got, []Underlay{b, a}) {
-		t.Errorf("Underlays = %v, want [%v %v] без правила без dport", got, b, a)
+	if got := Underlays(rules); !slices.Equal(got, []Underlay{{}, b, a}) {
+		t.Errorf("Underlays = %v, want [{} %v %v]: правило без dport - нулевое исключение", got, b, a)
 	}
 	if got := LoadedIDs(rules); len(got) != 1 || got["vpn"] != 11 {
 		t.Errorf("LoadedIDs = %v, want только vpn", got)

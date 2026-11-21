@@ -156,3 +156,30 @@ func TestExitRouteSkippedWhenPeersUnreadable(t *testing.T) {
 		t.Fatalf("причина не названа: %q", e.stderr.String())
 	}
 }
+
+func TestWireGuardExitWithoutPeerEndpointGetsNoRoute(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.wg = map[string]wgdev.Device{"vpn": {Port: 51820}}
+	e.run()
+	if e.f.idx("RouteAdd table=1000 0.0.0.0/0") >= 0 || len(e.f.underlay) != 0 {
+		t.Fatalf("маршрут через выход без исключения: исключения %v, журнал %v", e.f.underlay, e.f.log)
+	}
+	if !strings.Contains(e.stderr.String(), "нет адреса") {
+		t.Fatalf("причина не названа: %q", e.stderr.String())
+	}
+}
+
+// Исключение прежней сборки (только udp sport) не разбирается в Underlay и при опущенном выходе осталось бы загруженным.
+func TestUnreadableUnderlayReplacedWhileExitDown(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.f.exits["Office"] = nm.Exit{}
+	if code := e.run(); code != 0 {
+		t.Fatal(e.stderr.String())
+	}
+	e.f.underlay = []nftmark.Underlay{{}}
+	mustRestore(t, e, nil, 0)
+	if e.f.idx("SetMarks vpn") < 0 || len(e.f.underlay) != 0 {
+		t.Fatalf("старое исключение осталось: %v, журнал %v", e.f.underlay, e.f.log)
+	}
+}

@@ -256,7 +256,7 @@ func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, []Underlay, 
 	return loadedRules(rules), Underlays(rules), nil
 }
 
-// Underlays - исключения underlay загруженных правил по выражениям, а не по комментарию; правило, из которого порт и адрес не читаются, пропускается.
+// Underlays - исключения underlay загруженных правил по выражениям, а не по комментарию; правило, из которого порт и адрес не читаются (формат прежней сборки), даёт нулевой Underlay, чтобы сверка заменила таблицу.
 func Underlays(rules []*nftables.Rule) []Underlay {
 	var out []Underlay
 	for _, r := range rules {
@@ -264,9 +264,8 @@ func Underlays(rules []*nftables.Rule) []Underlay {
 		if !ok || !strings.HasPrefix(name, UnderlayPrefix) {
 			continue
 		}
-		if u, ok := parseUnderlay(r.Exprs); ok {
-			out = append(out, u)
-		}
+		u, _ := parseUnderlay(r.Exprs)
+		out = append(out, u)
 	}
 	slices.SortFunc(out, Underlay.Compare)
 	return out

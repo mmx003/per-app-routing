@@ -400,6 +400,9 @@ func (r *run) wireGuard(exits map[string]nm.Exit) (map[string][]nftmark.Underlay
 		if err == nil && dev.Port == 0 {
 			err = errors.New("порт UDP туннеля из ядра не прочитан")
 		}
+		if err == nil && len(dev.Peers) == 0 {
+			err = errors.New("ни у одного peer нет адреса")
+		}
 		if err != nil {
 			errs[name] = err
 			continue
