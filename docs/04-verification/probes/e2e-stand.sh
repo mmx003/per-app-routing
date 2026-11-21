@@ -23,6 +23,14 @@ logout() { [ -n "$HOLD" ] && { kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/nul
 underlay() { S 'p=$(sudo wg show wg0 listen-port 2>/dev/null); e=$(sudo wg show wg0 endpoints 2>/dev/null | awk "{print \$2}"); w="$p>$e"; t=$(sudo nft list chain inet per_app_routing out 2>/dev/null); c=$(echo "$t" | grep -o "underlay:[^\"]*" | cut -d: -f2- | xargs); r=$(echo "$t" | grep "ip daddr ${e%:*} " | grep "udp sport $p " | grep -c "udp dport ${e##*:} "); [ -n "$p" ] && [ "$c" = "$w" ] && [ "$r" = 1 ] && echo совпадает || echo "nft=[$c] правил=[$r] wg=[$w]"'; }
 # window_udp <порт>: процесс группы шлёт UDP с бывшего ListenPort к оракулу на порт 9 и к адресу вне peer; печатает исход каждой отправки
 window_udp() { S "sudo runuser -u pauser -- env XDG_RUNTIME_DIR=/run/user/$GUID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$GUID/bus timeout 6 systemd-run --user --scope --slice=vpn.slice --quiet python3 /tmp/pa-window.py $1"; }
+# excl_count <порт>: сколько правил исключения с udp sport <порт> в цепочке out таблицы утилиты
+excl_count() { S "sudo nft list chain inet per_app_routing out 2>/dev/null | grep -c 'udp sport $1 '"; }
+# window_checked <порт>: window_udp, засчитываемый, только если исключение порта стоит в цепочке до отправки и после неё; иначе "исключение-снято"
+window_checked() {
+  local pre out post
+  pre=$(excl_count "$1"); out=$(window_udp "$1"); post=$(excl_count "$1")
+  if [ "${pre:-0}" -ge 1 ] && [ "${post:-0}" -ge 1 ]; then echo "$out"; else echo "исключение-снято"; fi
+}
 hooks_state() { S 'for f in /etc/systemd/system/user@1001.service.d/90-per-app-routing.conf /etc/systemd/system/per-app-routing-restore.service /etc/systemd/system/per-app-routing-restore.timer /etc/NetworkManager/dispatcher.d/90-per-app-routing; do [ -e $f ] && echo -n "1" || echo -n "0"; done; echo " $(systemctl is-active per-app-routing-restore.timer) $(systemctl is-enabled per-app-routing-restore.timer 2>&1)"'; }
 # stats <начало окна> <начало отсчёта восстановления> [конец окна]: "EXIT отказы утечки секунды-до-первого-EXIT"
 stats() { S "awk -v t0=$1 -v tr=$2 -v t1=${3:-9999999999} -v pl=$PLAIN_IP -v ex=$EXIT_IP '\$1>=t0 && \$1<=t1 { g=substr(\$2,5); if (g==pl) L++; else if (g==ex) { E++; if (f==\"\" && \$1>=tr) f=\$1-tr } else N++ } END{printf \"%d %d %d %s\n\", E, N, L, (f==\"\"?\"-\":f)}' $LOG"; }
@@ -141,9 +149,17 @@ for dst in (("192.168.1.78", 9), ("192.0.2.1", 9)):
     s.close()
 print(" ".join(out))
 PY
-P=$(S 'sudo wg show wg0 listen-port')
-S 'sudo mv /etc/NetworkManager/dispatcher.d/90-per-app-routing /root/dispatcher.bak; sudo nmcli con down pa-vpn >/dev/null'
-ok "окно после падения выхода без хука NM: UDP группы с бывшего ListenPort $P к оракулу и мимо peer - отказ, не основная таблица" "$(window_udp "$P")" "PermissionError PermissionError"
+S 'sudo mv /etc/NetworkManager/dispatcher.d/90-per-app-routing /root/dispatcher.bak'
+for attempt in 1 2 3; do
+  P=$(S 'sudo wg show wg0 listen-port')
+  S 'sudo nmcli con down pa-vpn >/dev/null'
+  WIN=$(window_checked "$P")
+  [ "$WIN" != "исключение-снято" ] && break
+  echo "  попытка $attempt: до отправки или после неё исключения с sport $P в цепочке нет (таймер сверки снял его): отказ не засчитан"
+  [ "$attempt" = 3 ] && break
+  T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; sleep 2
+done
+ok "окно после падения выхода без хука NM: исключение с sport $P в цепочке и UDP группы с бывшего ListenPort к оракулу и мимо peer - отказ, не основная таблица" "$WIN" "PermissionError PermissionError"
 sleep 8
 T1=$(vt); S 'sudo nmcli con up pa-vpn >/dev/null'; await_exit "$T1"; verdict "выход поднялся (без dispatcher, только таймер)" "$T1" "$T1" 1
 ok "новый ListenPort после подъёма подхвачен (таймер)" "$(underlay)" совпадает

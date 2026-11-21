@@ -15,9 +15,7 @@ const (
 	ifManager  = "org.freedesktop.NetworkManager"
 	ifActive   = "org.freedesktop.NetworkManager.Connection.Active"
 	ifDevice   = "org.freedesktop.NetworkManager.Device"
-	ifWG       = "org.freedesktop.NetworkManager.Device.WireGuard"
-	typeWG     = 29 // NM_DEVICE_TYPE_WIREGUARD
-	stateUp    = 2  // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+	stateUp    = 2 // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
 	noObject   = dbus.ObjectPath("/")
 	callLimit  = 10 * time.Second
 )
@@ -26,9 +24,7 @@ const (
 type Exit struct {
 	Active bool
 	Iface  string // устройство, по которому идёт трафик соединения
-	// ListenPort - порт UDP туннеля, когда устройство выхода - WireGuard; 0 - не WireGuard.
-	ListenPort uint16
-	Err        error // выход нельзя определить однозначно
+	Err    error  // выход нельзя определить однозначно
 }
 
 type activeConn struct {
@@ -46,8 +42,6 @@ type device struct {
 	Ip6     dbus.ObjectPath
 	IPIface string
 	Iface   string
-	Type    uint32
-	Port    uint16
 }
 
 func str(p map[string]dbus.Variant, k string) string {
@@ -68,14 +62,7 @@ func parseActive(p map[string]dbus.Variant) activeConn {
 }
 
 func parseDevice(path dbus.ObjectPath, p map[string]dbus.Variant) device {
-	t, _ := p["DeviceType"].Value().(uint32)
-	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface"), Type: t}
-}
-
-// parseWireGuard - ListenPort устройства WireGuard (D-Bus тип q - uint16); свойства нет или тип другой - 0, исключения underlay не будет.
-func parseWireGuard(p map[string]dbus.Variant) uint16 {
-	port, _ := p["ListenPort"].Value().(uint16)
-	return port
+	return device{Path: path, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config"), IPIface: str(p, "IpInterface"), Iface: str(p, "Interface")}
 }
 
 func (d device) name() string {
@@ -121,7 +108,7 @@ func resolve(names []string, acs []activeConn, devs []device) map[string]Exit {
 			out[name] = Exit{}
 		case 1:
 			if d := pickIface(found[0], devs); d.name() != "" {
-				out[name] = Exit{Active: true, Iface: d.name(), ListenPort: d.Port}
+				out[name] = Exit{Active: true, Iface: d.name()}
 			} else {
 				out[name] = Exit{}
 			}
@@ -180,15 +167,7 @@ func read(getAll getAllFunc) ([]activeConn, []device, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("устройство %s: %w", p, err)
 		}
-		d := parseDevice(p, props)
-		if d.Type == typeWG {
-			wg, err := getAll(p, ifWG)
-			if err != nil {
-				return nil, nil, fmt.Errorf("устройство WireGuard %s: %w", p, err)
-			}
-			d.Port = parseWireGuard(wg)
-		}
-		devs = append(devs, d)
+		devs = append(devs, parseDevice(p, props))
 	}
 	return acs, devs, nil
 }

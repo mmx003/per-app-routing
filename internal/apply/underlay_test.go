@@ -14,7 +14,8 @@ import (
 
 func TestApplyExcludesWireGuardUnderlayBeforeSliceStarts(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	if code := e.run(); code != 0 {
 		t.Fatal(e.stderr.String())
 	}
@@ -30,11 +31,13 @@ func TestApplyExcludesWireGuardUnderlayBeforeSliceStarts(t *testing.T) {
 
 func TestRestoreFollowsNewListenPortAndExitDown(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	if code := e.run(); code != 0 {
 		t.Fatal(e.stderr.String())
 	}
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 40001}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 40001)
 	mustRestore(t, e, nil, 0)
 	if !slices.Equal(ports(e.f.underlay), []uint16{40001}) {
 		t.Fatalf("после смены порта: %v, want [40001]; журнал %v", e.f.underlay, e.f.log)
@@ -49,7 +52,8 @@ func TestRestoreFollowsNewListenPortAndExitDown(t *testing.T) {
 // Без ответа NetworkManager порт мог освободиться: оставленное исключение выпустило бы UDP процесса группы с этого порта мимо таблицы группы.
 func TestUnderlayDroppedWhenNetworkManagerDoesNotAnswer(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	if code := e.run(); code != 0 {
 		t.Fatal(e.stderr.String())
 	}
@@ -68,18 +72,34 @@ func TestNonWireGuardExitHasNoUnderlay(t *testing.T) {
 	if len(e.f.underlay) != 0 || e.f.find("underlay=") >= 0 {
 		t.Fatalf("выход не WireGuard: исключения %v, журнал %v", e.f.underlay, e.f.log)
 	}
+	if e.f.idx("RouteAdd table=1000 0.0.0.0/0") < 0 {
+		t.Fatalf("устройство не WireGuard (ядро ответило ErrNotWireGuard): маршрут через выход не добавлен, журнал %v", e.f.log)
+	}
+}
+
+// Признак выхода-WireGuard даёт ядро, а не NetworkManager: порт из ядра - единственный источник, нулевой порт не читается как «не WireGuard».
+func TestWireGuardExitWithUnreadPortGetsNoRoute(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 0)
+	e.run()
+	if i := e.f.idx("RouteAdd table=1000 0.0.0.0/0"); i >= 0 || len(e.f.underlay) != 0 {
+		t.Fatalf("порт туннеля не прочитан: исключения %v, журнал %v, want маршрута через выход нет", e.f.underlay, e.f.log)
+	}
 }
 
 // exitReturnsWithNewPort: группа применена при порте 51820, выход опущен, поднят с портом 40001.
 func exitReturnsWithNewPort(t *testing.T) *env {
 	t.Helper()
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	mustCode(t, e, 0)
 	e.f.exits["Office"] = nm.Exit{}
 	mustRestore(t, e, nil, 0)
 	e.f.log = nil
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 40001}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 40001)
 	return e
 }
 
@@ -106,7 +126,8 @@ func TestRestoreSkipsExitRoutesWhenUnderlayNotLoaded(t *testing.T) {
 // Исключение пропускает только поток туннеля к его peer: с освободившегося порта к другому адресу пакет процесса группы идёт под метку.
 func TestUnderlayNarrowedToEveryPeerOfTunnel(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	a, b := netip.MustParseAddrPort("[2001:db8::7]:4500"), netip.MustParseAddrPort("192.0.2.7:51820")
 	e.f.wg = map[string]wgdev.Device{"vpn": {Port: 58575, Peers: []netip.AddrPort{a, b}}}
 	mustCode(t, e, 0)
@@ -124,7 +145,8 @@ func TestUnderlayNarrowedToEveryPeerOfTunnel(t *testing.T) {
 // Без адресов peer исключение ставить не на что: маршрута через выход нет, strict держит группу закрытой.
 func TestExitRouteSkippedWhenPeersUnreadable(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn", ListenPort: 51820}
+	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
+	e.f.setWG("vpn", 51820)
 	e.f.wgErr = errors.New("семейство wireguard: нет")
 	e.run()
 	if i := e.f.idx("RouteAdd table=1000 0.0.0.0/0"); i >= 0 || len(e.f.underlay) != 0 {

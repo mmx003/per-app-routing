@@ -1,6 +1,7 @@
 package wgdev
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -39,7 +40,10 @@ func TestReadKernelDevice(t *testing.T) {
 	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "plain0"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Read("plain0"); err == nil {
-		t.Fatal("устройство не WireGuard прочитано без ошибки")
+	if _, err := Read("plain0"); !errors.Is(err, ErrNotWireGuard) {
+		t.Fatalf("устройство не WireGuard: err = %v, want ErrNotWireGuard", err)
+	}
+	if _, err := Read("absent0"); err == nil || errors.Is(err, ErrNotWireGuard) {
+		t.Fatalf("нет устройства: err = %v, want ошибка чтения, не ErrNotWireGuard (устройство, которое не прочиталось, не считается не-WireGuard)", err)
 	}
 }

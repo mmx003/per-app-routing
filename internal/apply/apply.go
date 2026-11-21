@@ -20,6 +20,7 @@ import (
 	"per-app-routing/internal/route"
 	"per-app-routing/internal/state"
 	"per-app-routing/internal/userunit"
+	"per-app-routing/internal/wgdev"
 )
 
 type group struct {
@@ -385,14 +386,20 @@ func (r *run) groups(cfgs []config.Group) []*group {
 	return out
 }
 
-// wireGuard читает из ядра порт и адреса peer активных выходов WireGuard: исключение underlay пропускает только поток самого туннеля, освободившийся порт процессу группы ничего не открывает.
+// wireGuard: признак WireGuard, порт и адреса peer активных выходов - из ядра; устройство, которое не прочиталось, не считается не-WireGuard (маршрут через выход не добавляется).
 func (r *run) wireGuard(exits map[string]nm.Exit) (map[string][]nftmark.Underlay, map[string]error) {
 	under, errs := map[string][]nftmark.Underlay{}, map[string]error{}
 	for name, e := range exits {
-		if !e.Active || e.ListenPort == 0 {
+		if !e.Active {
 			continue
 		}
 		dev, err := r.d.WireGuard(e.Iface)
+		if errors.Is(err, wgdev.ErrNotWireGuard) {
+			continue
+		}
+		if err == nil && dev.Port == 0 {
+			err = errors.New("порт UDP туннеля из ядра не прочитан")
+		}
 		if err != nil {
 			errs[name] = err
 			continue

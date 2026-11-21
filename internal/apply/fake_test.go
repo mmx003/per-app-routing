@@ -49,7 +49,7 @@ type fake struct {
 	nextID   uint64
 	marks    map[string]nftmark.LoadedRule
 	underlay []nftmark.Underlay
-	wg       map[string]wgdev.Device // устройство WireGuard по имени; нет - порт выхода и fakePeer
+	wg       map[string]wgdev.Device // устройство WireGuard по имени; нет - устройство не WireGuard
 	wgErr    error
 	masq     []nftmasq.Entry
 	users    map[string]config.User
@@ -247,6 +247,14 @@ func ports(us []nftmark.Underlay) []uint16 {
 	return out
 }
 
+// setWG - устройство iface в ядре стало WireGuard с портом port и peer fakePeer.
+func (f *fake) setWG(iface string, port uint16) {
+	if f.wg == nil {
+		f.wg = map[string]wgdev.Device{}
+	}
+	f.wg[iface] = wgdev.Device{Port: port, Peers: []netip.AddrPort{fakePeer}}
+}
+
 func (f *fake) WireGuard(iface string) (wgdev.Device, error) {
 	if f.wgErr != nil {
 		return wgdev.Device{}, f.wgErr
@@ -254,12 +262,7 @@ func (f *fake) WireGuard(iface string) (wgdev.Device, error) {
 	if d, ok := f.wg[iface]; ok {
 		return d, nil
 	}
-	for _, e := range f.exits {
-		if e.Active && e.Iface == iface && e.ListenPort != 0 {
-			return wgdev.Device{Port: e.ListenPort, Peers: []netip.AddrPort{fakePeer}}, nil
-		}
-	}
-	return wgdev.Device{}, fmt.Errorf("%s: не WireGuard", iface)
+	return wgdev.Device{}, fmt.Errorf("%s: %w", iface, wgdev.ErrNotWireGuard)
 }
 
 func (f *fake) LinkIndex(name string) (int, error) {
