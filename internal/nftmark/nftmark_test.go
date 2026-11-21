@@ -80,6 +80,14 @@ func TestLoadedIDsReadsGroupFromComment(t *testing.T) {
 	}
 }
 
+func TestLoadedIDsWithoutSocketExpr(t *testing.T) {
+	r := rule("vpn", 0x2ab9)
+	r.Exprs = r.Exprs[1:] // так правило приходит из ядра через GetRules
+	if got := LoadedIDs([]*nftables.Rule{r}); got["vpn"] != 0x2ab9 {
+		t.Errorf("LoadedIDs = %v, want vpn=0x2ab9", got)
+	}
+}
+
 func TestCompareFindsStaleRules(t *testing.T) {
 	groups := []Group{{Name: "same", Path: "s"}, {Name: "recreated", Path: "r"}, {Name: "gone", Path: "g"}, {Name: "unloaded", Path: "u"}}
 	current := map[string]uint64{"s": 1, "r": 3, "u": 4}

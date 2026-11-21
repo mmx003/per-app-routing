@@ -120,11 +120,11 @@ func LoadedIDs(rules []*nftables.Rule) map[string]uint64 {
 		if !ok {
 			continue
 		}
-		for i := 0; i+1 < len(r.Exprs); i++ {
-			s, ok := r.Exprs[i].(*expr.Socket)
-			cmp, ok2 := r.Exprs[i+1].(*expr.Cmp)
-			if ok && ok2 && s.Key == expr.SocketKeyCgroupv2 && len(cmp.Data) == 8 {
+		// Выражение socket google/nftables при чтении из ядра теряет (v0.3.0), поэтому id - первое 8-байтовое сравнение правила.
+		for _, e := range r.Exprs {
+			if cmp, ok := e.(*expr.Cmp); ok && cmp.Op == expr.CmpOpEq && len(cmp.Data) == 8 {
 				ids[name] = binaryutil.NativeEndian.Uint64(cmp.Data)
+				break
 			}
 		}
 	}

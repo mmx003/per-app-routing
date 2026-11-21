@@ -53,7 +53,7 @@ table inet obs {
 EOF
 cnt() { O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{printf "%s=%s ", n, $2}'; O nft reset counters table inet obs >/dev/null; echo; }
 NP=${PA_NFTPROBE:-}
-npcheck() { [ -n "$NP" ] && echo "  сверка Go: $(T "$NP" check pa grp "$CGP" 0x64; echo "код $?")"; }
+npcheck() { [ -n "$NP" ] || return 0; local out; out=$(T "$NP" check pa grp "$CGP" 0x64); echo "  сверка Go: $out (код $?)"; }
 load_mark() { if [ -n "$NP" ]; then T "$NP" load pa grp "$CGP" 0x64 >/dev/null; return; fi; T nft delete table inet pa 2>/dev/null; T nft -f - <<EOF
 table inet pa {
   chain out {
