@@ -14,6 +14,8 @@ import (
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/userdata"
+
+	"per-app-routing/internal/nfttable"
 )
 
 // CgroupRoot - корень иерархии cgroup v2.
@@ -103,13 +105,7 @@ func Apply(c *nftables.Conn, table, root string, groups []Group) error {
 }
 
 // Remove удаляет таблицу меток целиком; таблицы нет - не ошибка.
-func Remove(c *nftables.Conn, table string) error {
-	c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: table})
-	if err := c.Flush(); err != nil && !isMissing(err) {
-		return fmt.Errorf("удаление таблицы %s: %w", table, err)
-	}
-	return nil
-}
+func Remove(c *nftables.Conn, table string) error { return nfttable.Drop(c, table) }
 
 // LoadedRule - загруженное правило метки группы: id cgroup, с которым оно сверяется, и метка, которую оно ставит.
 type LoadedRule struct {
@@ -119,16 +115,11 @@ type LoadedRule struct {
 
 // Loaded читает правила меток таблицы по имени группы из комментария правила; таблицы нет - пустая карта.
 func Loaded(c *nftables.Conn, table string) (map[string]LoadedRule, error) {
-	t := &nftables.Table{Family: nftables.TableFamilyINet, Name: table}
-	rules, err := c.GetRules(t, &nftables.Chain{Name: chainName, Table: t})
-	if err != nil && !isMissing(err) {
-		return nil, fmt.Errorf("правила таблицы %s: %w", table, err)
+	rules, err := nfttable.Rules(c, table, chainName)
+	if err != nil {
+		return nil, err
 	}
 	return loadedRules(rules), nil
-}
-
-func isMissing(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT)
 }
 
 // Check сверяет загруженные правила таблицы с текущими slice групп.

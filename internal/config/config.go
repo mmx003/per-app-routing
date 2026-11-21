@@ -76,9 +76,16 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s:%d:%d: %s", e.Path, e.Line, e.Col, e.Msg)
 }
 
+// ErrNoUser - пользователя нет в системе (в отличие от сбоя самого поиска).
+var ErrNoUser = errors.New("пользователя нет в системе")
+
 // SystemLookup ищет пользователя в системе: при CGO_ENABLED=0 os/user читает только /etc/passwd.
 func SystemLookup(name string) (User, error) {
 	u, err := user.Lookup(name)
+	var unknown user.UnknownUserError
+	if errors.As(err, &unknown) {
+		return User{}, fmt.Errorf("%w: %w", ErrNoUser, err)
+	}
 	if err != nil {
 		return User{}, err
 	}

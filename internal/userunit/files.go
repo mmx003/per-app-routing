@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -71,11 +72,34 @@ func openUnitDir(home string, uid, gid uint32, create bool) (int, error) {
 	return fd, nil
 }
 
+// mkdirOwned создаёт каталог 0700 и отдаёт его пользователю только через дескриптор каталога: имя между mkdir и chown не подменить.
 func mkdirOwned(dirfd int, name string, uid, gid uint32) error {
-	if err := unix.Mkdirat(dirfd, name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+	created := true
+	if err := unix.Mkdirat(dirfd, name, 0o700); errors.Is(err, unix.EEXIST) {
+		created = false
+	} else if err != nil {
 		return err
 	}
-	return unix.Fchownat(dirfd, name, int(uid), int(gid), unix.AT_SYMLINK_NOFOLLOW) // #nosec G115 -- uid и gid из /etc/passwd
+	fd, err := openat2(dirfd, name, unix.O_DIRECTORY|unix.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	self := uint32(os.Geteuid()) // #nosec G115 -- euid неотрицателен
+	if st.Uid != self {
+		if created {
+			return fmt.Errorf("каталог %s подменён: владелец uid %d, ждали %d", name, st.Uid, self)
+		}
+		return nil
+	}
+	if !created && st.Uid == uid {
+		return nil
+	}
+	return unix.Fchown(fd, int(uid), int(gid)) // #nosec G115 -- uid и gid из /etc/passwd
 }
 
 // readUnit читает файл юнита через открытый каталог; файла нет - (nil, nil).
@@ -158,7 +182,27 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 	return true, unix.Fsync(dirfd)
 }
 
-// RemoveSlice удаляет файл юнита slice группы, если он от утилиты; нет каталога или файла - removed=false.
+// CheckSlice сообщает, есть ли файл юнита slice группы; файл без маркера утилиты - ErrForeign.
+func CheckSlice(home string, uid uint32, group string) (present bool, err error) {
+	dirfd, err := openUnitDir(home, uid, 0, false)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.Close(dirfd) }()
+	cur, err := readUnit(dirfd, UnitName(group))
+	if err != nil || cur == nil {
+		return false, err
+	}
+	if !IsOwn(cur) {
+		return false, fmt.Errorf("%s: %w", UnitName(group), ErrForeign)
+	}
+	return true, nil
+}
+
+// RemoveSlice удаляет файл юнита slice группы и симлинк на него в default.target.wants (Disable у юнита без файла не работает); чужой файл - ErrForeign; removed - что-то снято.
 func RemoveSlice(home string, uid uint32, group string) (removed bool, err error) {
 	dirfd, err := openUnitDir(home, uid, 0, false)
 	if errors.Is(err, unix.ENOENT) {
@@ -170,14 +214,56 @@ func RemoveSlice(home string, uid uint32, group string) (removed bool, err error
 	defer func() { _ = unix.Close(dirfd) }()
 	name := UnitName(group)
 	cur, err := readUnit(dirfd, name)
-	if err != nil || cur == nil {
+	if err != nil {
 		return false, err
 	}
-	if !IsOwn(cur) {
+	if cur != nil && !IsOwn(cur) {
 		return false, fmt.Errorf("%s: %w", name, ErrForeign)
 	}
-	if err := unix.Unlinkat(dirfd, name, 0); err != nil {
-		return false, fmt.Errorf("удаление юнита %s: %w", name, err)
+	if cur != nil {
+		if err := unix.Unlinkat(dirfd, name, 0); err != nil {
+			return false, fmt.Errorf("удаление юнита %s: %w", name, err)
+		}
+		removed = true
 	}
-	return true, unix.Fsync(dirfd)
+	link, err := removeWantsLink(dirfd, name)
+	if err != nil {
+		return removed, err
+	}
+	if removed || link {
+		return true, unix.Fsync(dirfd)
+	}
+	return false, nil
+}
+
+const wantsDir = "default.target.wants"
+
+// removeWantsLink снимает симлинк юнита в default.target.wants; обычный файл с этим именем не трогается.
+func removeWantsLink(dirfd int, name string) (bool, error) {
+	fd, err := openat2(dirfd, wantsDir, unix.O_DIRECTORY|unix.O_RDONLY, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		if isLink(err) {
+			return false, fmt.Errorf("%s: %w", wantsDir, ErrSymlink)
+		}
+		return false, fmt.Errorf("%s: %w", wantsDir, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	buf := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(fd, name, buf)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EINVAL) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s/%s: %w", wantsDir, name, err)
+	}
+	if filepath.Base(string(buf[:n])) != name {
+		return false, nil
+	}
+	if err := unix.Unlinkat(fd, name, 0); err != nil {
+		return false, fmt.Errorf("%s/%s: %w", wantsDir, name, err)
+	}
+	return true, unix.Fsync(fd)
 }

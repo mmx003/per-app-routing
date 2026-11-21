@@ -204,7 +204,7 @@ func TestRunRuleAddFailureKeepsGroupOutOfMarks(t *testing.T) {
 
 func TestRunForeignUnitFileSkipsGroup(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	e.f.foreign["vpn"] = true
+	e.f.foreign[uk(1000, "vpn")] = true
 	if code := e.run(); code != CodePartial {
 		t.Fatalf("код %d", code)
 	}
@@ -309,40 +309,12 @@ func TestRunRemovedGroupIsTornDownInSafeOrder(t *testing.T) {
 	if f.idx("Stop") >= 0 {
 		t.Fatalf("запущенный slice остановлен: %v", f.log)
 	}
-	if len(f.rules) != 0 || len(f.routes[1000]) != 0 || len(f.masq) != 0 || len(f.marks) != 0 || f.units["vpn"] {
+	if len(f.rules) != 0 || len(f.routes[1000]) != 0 || len(f.masq) != 0 || len(f.marks) != 0 || f.units[uk(1000, "vpn")] {
 		t.Fatalf("остатки группы: rules=%v routes=%v masq=%v marks=%v", f.rules, f.routes[1000], f.masq, f.marks)
 	}
 	st, err := state.Load(e.paths.StateDir)
 	if err != nil || len(st.Groups) != 0 {
 		t.Fatalf("состояние %v, %v", st, err)
-	}
-}
-
-func TestRunRemovedGroupWithoutUserSessionFinishesNextTime(t *testing.T) {
-	e := newEnv(t, oneGroup)
-	if code := e.run(); code != 0 {
-		t.Fatal(e.stderr.String())
-	}
-	e.setConfig("groups: {}\n")
-	e.f.running[1000] = false
-	if code := e.run(); code != 0 || !strings.Contains(e.stderr.String(), "доделает следующий apply") {
-		t.Fatalf("код %d: %s", code, e.stderr.String())
-	}
-	if e.f.idx("RemoveUnit vpn") < 0 || e.f.idx("Disable") >= 0 {
-		t.Fatalf("без менеджера файл удаляется, Disable нет: %v", e.f.log)
-	}
-	if !strings.Contains(e.state(), "unit_pending") {
-		t.Fatalf("флаг unit_pending не записан: %s", e.state())
-	}
-	e.f.running[1000] = true
-	if code := e.run(); code != 0 {
-		t.Fatalf("код %d: %s", code, e.stderr.String())
-	}
-	if e.f.idx("Disable vpn.slice") < 0 {
-		t.Fatalf("Disable не доделан: %v", e.f.log)
-	}
-	if st, _ := state.Load(e.paths.StateDir); len(st.Groups) != 0 {
-		t.Fatalf("запись осталась: %v", st)
 	}
 }
 
@@ -391,7 +363,7 @@ func TestRunRepairsDeletedRuleAndUnit(t *testing.T) {
 		t.Fatal(e.stderr.String())
 	}
 	e.f.rules = slices.DeleteFunc(e.f.rules, func(r netlink.Rule) bool { return r.Family == netlink.FAMILY_V6 })
-	delete(e.f.units, "vpn")
+	delete(e.f.units, uk(1000, "vpn"))
 	if code := e.run(); code != 0 {
 		t.Fatal(e.stderr.String())
 	}

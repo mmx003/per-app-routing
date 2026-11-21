@@ -27,6 +27,7 @@
 - `internal/nm/` — активное соединение NetworkManager и его устройство по D-Bus (только чтение)
 - `internal/userunit/` — юнит slice группы и менеджер systemd пользователя
 - `internal/nftmark/` — правило метки slice группы в nftables и его сверка со slice (ADR-0001, пп. 4, 11)
+- `internal/nfttable/` — чтение правил и снятие таблицы inet по имени, общие для nftmark и nftmasq
 - `internal/nftmasq/` — masquerade пакетов группы по метке (ADR-0001, п. 9)
 - `internal/netnstest/` — перезапуск теста в своём user+net namespace; `PA_REQUIRE_NETNS=1` превращает пропуск в падение
 

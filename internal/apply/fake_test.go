@@ -47,6 +47,9 @@ type fake struct {
 	users    map[string]config.User
 
 	ruleAddErr error
+	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
+	dialErr    map[uint32]error
+	noV6       bool
 	stateDir   string
 	onRuleAdd  func()
 }
@@ -55,6 +58,8 @@ func newFake() *fake {
 	f := &fake{
 		routes:  map[int][]netlink.Route{},
 		links:   map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
+		fail:    map[string]error{},
+		dialErr: map[uint32]error{},
 		exits:   map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
 		running: map[uint32]bool{1000: true, 1001: true},
 		status:  map[string]userunit.Status{},
@@ -86,6 +91,9 @@ func mainRoutes() []netlink.Route {
 		{Family: netlink.FAMILY_V6, LinkIndex: vpnIdx, Dst: lan6, Protocol: unix.RTPROT_KERNEL, Type: unix.RTN_UNICAST},
 	}
 }
+
+// uk - ключ юнита и его состояния: у каждого пользователя свои файлы и менеджер.
+func uk(uid uint32, name string) string { return fmt.Sprintf("%d/%s", uid, name) }
 
 func (f *fake) logf(format string, a ...any) { f.log = append(f.log, fmt.Sprintf(format, a...)) }
 
@@ -125,6 +133,9 @@ func (f *fake) Resolve(_ context.Context, names []string) (map[string]nm.Exit, e
 }
 
 func (f *fake) Rules(family int) ([]netlink.Rule, error) {
+	if f.noV6 && family == netlink.FAMILY_V6 {
+		return nil, unix.EAFNOSUPPORT
+	}
 	var out []netlink.Rule
 	for _, r := range f.rules {
 		if r.Family == family {
@@ -154,6 +165,9 @@ func (f *fake) RuleAdd(r netlink.Rule) error {
 }
 
 func (f *fake) RuleDel(r netlink.Rule) error {
+	if err := f.fail["RuleDel"]; err != nil {
+		return err
+	}
 	i := slices.IndexFunc(f.rules, func(x netlink.Rule) bool {
 		return x.Family == r.Family && x.Priority == r.Priority && x.Mark == r.Mark && kind(x) == kind(r)
 	})
@@ -188,12 +202,18 @@ func (f *fake) Tables(family int) (map[int]bool, error) {
 }
 
 func (f *fake) RouteAdd(r netlink.Route) error {
+	if err := f.fail["RouteAdd"]; err != nil {
+		return err
+	}
 	f.logf("RouteAdd table=%d %v dev=%d", r.Table, r.Dst, r.LinkIndex)
 	f.routes[r.Table] = append(f.routes[r.Table], r)
 	return nil
 }
 
 func (f *fake) RouteDel(r netlink.Route) error {
+	if err := f.fail["RouteDel"]; err != nil {
+		return err
+	}
 	i := slices.IndexFunc(f.routes[r.Table], func(x netlink.Route) bool { return route.RouteKey(x) == route.RouteKey(r) })
 	if i < 0 {
 		return unix.ENOENT
@@ -226,6 +246,9 @@ func (f *fake) Marks() (map[string]nftmark.LoadedRule, error) {
 }
 
 func (f *fake) SetMarks(groups []nftmark.Group) error {
+	if err := f.fail["SetMarks"]; err != nil {
+		return err
+	}
 	marks := map[string]nftmark.LoadedRule{}
 	var names []string
 	for _, g := range groups {
@@ -267,6 +290,9 @@ type fakeMgr struct {
 }
 
 func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
+	if err := f.dialErr[uid]; err != nil {
+		return nil, err
+	}
 	if !f.running[uid] {
 		return nil, userunit.ErrNotRunning
 	}
@@ -276,35 +302,51 @@ func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
 func (m *fakeMgr) Close() {}
 
 func (m *fakeMgr) Reload(context.Context) error {
+	if err := m.f.fail["Reload"]; err != nil {
+		return err
+	}
 	m.f.logf("Reload %d", m.uid)
 	return nil
 }
 
 func (m *fakeMgr) Status(_ context.Context, unit string) (userunit.Status, error) {
-	return m.f.status[unit], nil
+	return m.f.status[uk(m.uid, unit)], nil
 }
 
 func (m *fakeMgr) Enable(_ context.Context, unit string) error {
+	if err := m.f.fail["Enable"]; err != nil {
+		return err
+	}
 	m.f.logf("Enable %s", unit)
-	s := m.f.status[unit]
+	s := m.f.status[uk(m.uid, unit)]
 	s.Enabled = true
-	m.f.status[unit] = s
+	m.f.status[uk(m.uid, unit)] = s
 	return nil
 }
 
+// Disable отвечает, как systemd 255: юнит без файла - ошибка "does not exist".
 func (m *fakeMgr) Disable(_ context.Context, unit string) error {
+	if err := m.f.fail["Disable"]; err != nil {
+		return err
+	}
+	if !m.f.units[uk(m.uid, strings.TrimSuffix(unit, ".slice"))] {
+		return fmt.Errorf("Unit file %s does not exist.", unit)
+	}
 	m.f.logf("Disable %s", unit)
-	s := m.f.status[unit]
+	s := m.f.status[uk(m.uid, unit)]
 	s.Enabled = false
-	m.f.status[unit] = s
+	m.f.status[uk(m.uid, unit)] = s
 	return nil
 }
 
 func (m *fakeMgr) Start(_ context.Context, unit string) error {
+	if err := m.f.fail["Start"]; err != nil {
+		return err
+	}
 	m.f.logf("Start %s", unit)
-	s := m.f.status[unit]
+	s := m.f.status[uk(m.uid, unit)]
 	s.Active = true
-	m.f.status[unit] = s
+	m.f.status[uk(m.uid, unit)] = s
 	path := SlicePath(config.Group{UID: m.uid, Name: strings.TrimSuffix(unit, ".slice")})
 	if _, ok := m.f.ids[path]; !ok {
 		m.f.nextID++
@@ -313,27 +355,42 @@ func (m *fakeMgr) Start(_ context.Context, unit string) error {
 	return nil
 }
 
-func (f *fake) Write(_ string, _, _ uint32, group string) (bool, error) {
-	if f.foreign[group] {
+func (f *fake) Write(_ string, uid, _ uint32, group string) (bool, error) {
+	if f.foreign[uk(uid, group)] {
 		return false, userunit.ErrForeign
 	}
-	if f.units[group] {
+	if f.units[uk(uid, group)] {
 		return false, nil
 	}
-	f.units[group] = true
-	f.logf("WriteUnit %s", group)
+	f.units[uk(uid, group)] = true
+	f.logf("WriteUnit %s uid=%d", group, uid)
 	return true, nil
 }
 
-func (f *fake) Remove(_ string, _ uint32, group string) (bool, error) {
-	if f.foreign[group] {
+func (f *fake) Check(_ string, uid uint32, group string) (bool, error) {
+	if f.foreign[uk(uid, group)] {
 		return false, userunit.ErrForeign
 	}
-	if !f.units[group] {
+	return f.units[uk(uid, group)], nil
+}
+
+// Remove снимает файл и ссылку (она же Enabled юнита): по ссылке без файла тоже есть что снять.
+func (f *fake) Remove(_ string, uid uint32, group string) (bool, error) {
+	if err := f.fail["Remove"]; err != nil {
+		return false, err
+	}
+	if f.foreign[uk(uid, group)] {
+		return false, userunit.ErrForeign
+	}
+	key, unit := uk(uid, group), group+".slice"
+	s := f.status[uk(uid, unit)]
+	if !f.units[key] && !s.Enabled {
 		return false, nil
 	}
-	delete(f.units, group)
-	f.logf("RemoveUnit %s", group)
+	delete(f.units, key)
+	s.Enabled = false
+	f.status[uk(uid, unit)] = s
+	f.logf("RemoveUnit %s uid=%d", group, uid)
 	return true, nil
 }
 
@@ -355,6 +412,17 @@ func newEnv(t *testing.T, cfg string) *env {
 	e.f.stateDir = e.paths.StateDir
 	e.setConfig(cfg)
 	return e
+}
+
+func (e *env) setRtTables(body string) {
+	e.t.Helper()
+	dir := filepath.Join(e.paths.RtTablesRoot, "etc/iproute2")
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- временный каталог теста
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rt_tables"), []byte(body), 0o644); err != nil { // #nosec G306 -- временный каталог теста
+		e.t.Fatal(err)
+	}
 }
 
 func (e *env) setConfig(body string) {
@@ -388,7 +456,7 @@ func (e *env) lookup(name string) (config.User, error) {
 	if u, ok := e.f.users[name]; ok {
 		return u, nil
 	}
-	return config.User{}, fmt.Errorf("пользователь %s не найден", name)
+	return config.User{}, fmt.Errorf("%w: %s", config.ErrNoUser, name)
 }
 
 // run запускает Run с чистыми буферами вывода и журналом.

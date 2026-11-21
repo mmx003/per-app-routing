@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Проба pa apply на временном пользователе и в тестовых netns (patest - "машина", paout - "интернет"); сеть хоста, её правила и маршруты не трогаются.
+# Проба pa apply на временном пользователе и в тестовых netns (patest - "машина", paout - "интернет"); pa-applyprobe идёт внутри patest, сеть хоста не трогается: в конце сверяется ip rule и nft хоста.
 set -u
 [ "$(id -u)" = 0 ] || { echo "запускать через sudo"; exit 1; }
 AP=$(realpath "${1:?путь к bin/pa-applyprobe}")
+HS() { { ip rule show; ip -6 rule show; nft list tables; } 2>&1; }
+HB=$(HS)
 TU=pa-probe; H=/var/tmp/pa-probe-home
 id "$TU" >/dev/null 2>&1 && { echo "пользователь $TU уже есть - стоп"; exit 1; }
 D=$(mktemp -d /run/pa-apply-probe.XXXXXX) || exit 1; chmod 700 "$D"
@@ -16,6 +18,7 @@ cleanup() {
   rmdir "$SYS/probe-test" 2>/dev/null
   systemctl stop "user@$TUID.service" 2>/dev/null
   userdel -r "$TU" 2>/dev/null; rm -rf "$H" "$D"; ip netns del patest 2>/dev/null; ip netns del paout 2>/dev/null
+  if [ "$(HS)" = "$HB" ]; then echo "== сеть хоста: ip rule, ip -6 rule и таблицы nft те же, что до пробы"; else echo "== НЕ ТАК: сеть хоста изменилась"; diff <(echo "$HB") <(HS) | head -20; FAIL=1; fi
   echo "== уборка: пользователь $(id "$TU" >/dev/null 2>&1 && echo ОСТАЛСЯ || echo удалён), netns $(ip netns list | grep -c -E 'patest|paout') осталось, каталог пробы $([ -d "$D" ] && echo ОСТАЛСЯ || echo удалён)"
   [ "$FAIL" = 0 ] && echo "== ИТОГ: все проверки пройдены" || echo "== ИТОГ: есть расхождения"
   exit "$FAIL"
@@ -57,7 +60,7 @@ cnt() { C=$(O nft list counters table inet obs | awk '/counter/{n=$2} /packets/{
 val() { echo "$C" | tr ' ' '\n' | grep "^$1=" | cut -d= -f2; }
 png() { local out; out=$("$@" 2>&1); [ $? = 0 ] && echo "ответ есть" || echo "нет ответа: $(echo "$out" | grep -m1 -i -E 'unreach|prohibit|filtered|denied|loss' | sed 's/^ *//')"; }
 grp() { sh -c 'echo $$ > "$0/cgroup.procs"; shift; exec "$@"' "$SYS/probe-test" x nsenter --net=/run/netns/patest "$@"; }
-apply() { "$AP" "$CFG" "$ST" "$@"; local c=$?; echo "  код apply: $c"; return $c; }
+apply() { T "$AP" "$CFG" "$ST" "$@"; local c=$?; echo "  код apply: $c"; return $c; }
 snap() { { T ip rule show; T ip -6 rule show; T nft -a list table inet per_app_routing; T nft -a list table inet per_app_routing_nat; T ip route show table all; T ip -6 route show table all; stat -c '%Y %n' "$UNIT"; } 2>&1; }
 
 printf 'groups:\n  probe:\n    user: %s\n    exit: Probe\n' "$TU" > "$CFG"; chmod 600 "$CFG"

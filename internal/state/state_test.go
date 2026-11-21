@@ -89,7 +89,7 @@ func TestSaveLoadRoundTripAndPermissions(t *testing.T) {
 		t.Fatalf("Load без файла = %v, %v, want пустое", s, err)
 	}
 	s := New()
-	s.Groups["vpn"] = Group{User: "a", UID: 1000, Table: 1000, Mark: 0x1000, Priority: 1000, MasqIface: "vpn0"}
+	s.Groups["vpn"] = Group{User: "a", UID: 1000, Table: 1000, Mark: 0x1000, Priority: 1000, Former: []Owner{{User: "b", UID: 1001}}}
 	if err := Save(dir, s); err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +108,18 @@ func TestSaveLoadRoundTripAndPermissions(t *testing.T) {
 	ents, _ := os.ReadDir(dir)
 	if len(ents) != 1 {
 		t.Fatalf("в каталоге %v, want только state.json", ents)
+	}
+}
+
+func TestEqualSeesFormerOwners(t *testing.T) {
+	a, b := New(), New()
+	a.Groups["vpn"] = Group{User: "a", UID: 1000, Table: 1000}
+	b.Groups["vpn"] = Group{User: "a", UID: 1000, Table: 1000, Former: []Owner{{User: "x", UID: 1}}}
+	if a.Equal(b) || b.Equal(a) {
+		t.Fatal("прежний владелец не виден в сравнении состояний")
+	}
+	if !b.Equal(b.Clone()) {
+		t.Fatal("копия не равна оригиналу")
 	}
 }
 

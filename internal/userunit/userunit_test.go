@@ -197,6 +197,122 @@ func TestRemoveSlice(t *testing.T) {
 	}
 }
 
+func linkWants(t *testing.T, home, target string) string {
+	t.Helper()
+	wants := filepath.Join(home, ".config/systemd/user/default.target.wants")
+	if err := os.MkdirAll(wants, 0o755); err != nil { // #nosec G301 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	link := filepath.Join(wants, "vpn.slice")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func TestRemoveSliceRemovesWantsLinkEvenWithoutFile(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if _, err := WriteSlice(home, uid, gid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	unit := filepath.Join(home, ".config/systemd/user/vpn.slice")
+	link := linkWants(t, home, unit)
+	if err := os.Remove(unit); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := RemoveSlice(home, uid, "vpn"); err != nil || !removed {
+		t.Fatalf("RemoveSlice = %v, %v, want removed: ссылка без файла тоже снимается", removed, err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ссылка осталась: %v", err)
+	}
+	if removed, err := RemoveSlice(home, uid, "vpn"); err != nil || removed {
+		t.Fatalf("повторно: %v, %v", removed, err)
+	}
+}
+
+func TestRemoveSliceKeepsForeignWantsEntries(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if _, err := WriteSlice(home, uid, gid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	wants := filepath.Join(home, ".config/systemd/user/default.target.wants")
+	if err := os.MkdirAll(wants, 0o755); err != nil { // #nosec G301 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	regular := filepath.Join(wants, "vpn.slice")
+	if err := os.WriteFile(regular, []byte("моё"), 0o644); err != nil { // #nosec G306 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	if _, err := RemoveSlice(home, uid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(regular); err != nil {
+		t.Fatalf("обычный файл пользователя в wants удалён: %v", err)
+	}
+	other := filepath.Join(wants, "other.slice")
+	if err := os.Symlink(filepath.Join(home, "x/other.slice"), other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveSlice(home, uid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("ссылка другого юнита снята: %v", err)
+	}
+}
+
+func TestRemoveSliceForeignFileKeepsLink(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config/systemd/user")
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vpn.slice"), []byte("[Unit]\n"), 0o644); err != nil { // #nosec G306 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	link := linkWants(t, home, filepath.Join(dir, "vpn.slice"))
+	uid, _ := ids()
+	if _, err := RemoveSlice(home, uid, "vpn"); !errors.Is(err, ErrForeign) {
+		t.Fatalf("err = %v, want ErrForeign", err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("ссылка на чужой юнит снята: %v", err)
+	}
+}
+
+func TestCheckSlice(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if present, err := CheckSlice(home, uid, "vpn"); err != nil || present {
+		t.Fatalf("без каталога: %v, %v", present, err)
+	}
+	if _, err := WriteSlice(home, uid, gid, "vpn"); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := CheckSlice(home, uid, "vpn"); err != nil || !present {
+		t.Fatalf("свой файл: %v, %v", present, err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config/systemd/user/vpn.slice"), []byte("[Unit]\n"), 0o644); err != nil { // #nosec G306 -- тест во временном каталоге
+		t.Fatal(err)
+	}
+	if _, err := CheckSlice(home, uid, "vpn"); !errors.Is(err, ErrForeign) {
+		t.Fatalf("чужой файл: %v, want ErrForeign", err)
+	}
+}
+
+func TestOwnershipChangesGoThroughDescriptors(t *testing.T) {
+	src, err := os.ReadFile("files.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), "Fchownat") {
+		t.Fatal("chown по имени: между созданием и chown имя можно подменить, владелец меняется через дескриптор")
+	}
+}
+
 func TestDialWithoutSocketIsNotRunning(t *testing.T) {
 	if _, err := Dial(t.Context(), t.TempDir(), 4242); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("err = %v, want ErrNotRunning", err)

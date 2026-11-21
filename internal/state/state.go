@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 )
@@ -24,15 +25,24 @@ const (
 	PriorityMax = 1998
 )
 
-// Group - номера и состояние одной группы.
+// Owner - пользователь, у которого утилита завела юнит slice группы.
+type Owner struct {
+	User string `json:"user"`
+	UID  uint32 `json:"uid"`
+}
+
+// Group - номера и владелец одной группы. Former - прежние владельцы (смена user у группы), у которых юнит ещё не снят: запись живёт, пока снятие не завершится.
 type Group struct {
-	User        string `json:"user"`
-	UID         uint32 `json:"uid"`
-	Table       int    `json:"table"`
-	Mark        uint32 `json:"mark"`
-	Priority    int    `json:"priority"`
-	MasqIface   string `json:"masq_iface,omitempty"`
-	UnitPending bool   `json:"unit_pending,omitempty"`
+	User     string  `json:"user"`
+	UID      uint32  `json:"uid"`
+	Table    int     `json:"table"`
+	Mark     uint32  `json:"mark"`
+	Priority int     `json:"priority"`
+	Former   []Owner `json:"former,omitempty"`
+}
+
+func (g Group) equal(o Group) bool {
+	return g.User == o.User && g.UID == o.UID && g.Table == o.Table && g.Mark == o.Mark && g.Priority == o.Priority && slices.Equal(g.Former, o.Former)
 }
 
 // State - содержимое state.json.
@@ -59,7 +69,7 @@ func (s State) Equal(o State) bool {
 		return false
 	}
 	for k, v := range s.Groups {
-		if w, ok := o.Groups[k]; !ok || w != v {
+		if w, ok := o.Groups[k]; !ok || !w.equal(v) {
 			return false
 		}
 	}

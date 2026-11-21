@@ -109,6 +109,15 @@ func TestUnknownUserPointsAtUserValue(t *testing.T) {
 	wantErr(t, errs, "c.yaml:3:11: пользователь \"ghost\" не найден")
 }
 
+func TestSystemLookupSeparatesMissingUserFromFailure(t *testing.T) {
+	if _, err := SystemLookup("pa-no-such-user-q7"); !errors.Is(err, ErrNoUser) {
+		t.Fatalf("err = %v, want ErrNoUser", err)
+	}
+	if u, err := SystemLookup("root"); err != nil || u.UID != 0 {
+		t.Fatalf("root: %+v, %v", u, err)
+	}
+}
+
 func TestAllErrorsCollected(t *testing.T) {
 	_, errs := parse(t, "groups:\n  my-vpn: {user: a, exit: x}\n  other: {user: ghost, exit: x, bogus: 1}\n")
 	if len(errs) != 3 {

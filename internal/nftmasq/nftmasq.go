@@ -3,16 +3,15 @@ package nftmasq
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io/fs"
 	"sort"
-	"syscall"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/userdata"
+
+	"per-app-routing/internal/nfttable"
 )
 
 const chainName = "post"
@@ -81,16 +80,11 @@ func parse(r *nftables.Rule) (Entry, bool) {
 	return e, haveMark && haveIface && masq
 }
 
-func isMissing(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT)
-}
-
 // Loaded читает загруженные правила masquerade таблицы; таблицы нет - пусто.
 func Loaded(c *nftables.Conn, table string) ([]Entry, error) {
-	t := &nftables.Table{Family: nftables.TableFamilyINet, Name: table}
-	rules, err := c.GetRules(t, &nftables.Chain{Name: chainName, Table: t})
-	if err != nil && !isMissing(err) {
-		return nil, fmt.Errorf("правила таблицы %s: %w", table, err)
+	rules, err := nfttable.Rules(c, table, chainName)
+	if err != nil {
+		return nil, err
 	}
 	var out []Entry
 	for _, r := range rules {
@@ -113,9 +107,8 @@ func Sync(c *nftables.Conn, table string, want []Entry) (bool, error) {
 		return false, nil
 	}
 	if len(want) == 0 {
-		c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: table})
-		if err := c.Flush(); err != nil && !isMissing(err) {
-			return false, fmt.Errorf("удаление таблицы %s: %w", table, err)
+		if err := nfttable.Drop(c, table); err != nil {
+			return false, err
 		}
 		return true, nil
 	}

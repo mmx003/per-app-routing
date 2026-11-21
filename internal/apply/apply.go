@@ -50,6 +50,7 @@ type run struct {
 	code     int
 	changes  []string
 	snap     snapshot
+	foreign  *state.Occupied
 	managers map[uint32]managerSlot
 }
 
@@ -157,13 +158,8 @@ func (r *run) apply() int {
 		for _, g := range groups {
 			r.dropStale(g)
 		}
+		r.dropFormer(groups, &cur)
 		r.removeGroups(cfg, &cur)
-	}
-	for _, g := range groups {
-		if sg, ok := cur.Groups[g.cfg.Name]; ok {
-			sg.MasqIface = g.iface
-			cur.Groups[g.cfg.Name] = sg
-		}
 	}
 	if !cur.Equal(saved) {
 		if err := state.Save(r.p.StateDir, cur); err != nil {
@@ -174,9 +170,12 @@ func (r *run) apply() int {
 }
 
 func (r *run) snapshot() (*state.Occupied, error) {
-	occ := state.NewOccupied()
-	if err := occ.AddRtTables(r.p.RtTablesRoot); err != nil {
-		return nil, err
+	occ, foreign := state.NewOccupied(), state.NewOccupied()
+	r.foreign = foreign
+	for _, o := range []*state.Occupied{occ, foreign} {
+		if err := o.AddRtTables(r.p.RtTablesRoot); err != nil {
+			return nil, err
+		}
 	}
 	r.snap.families = []int{netlink.FAMILY_V4}
 	for _, f := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
@@ -193,6 +192,9 @@ func (r *run) snapshot() (*state.Occupied, error) {
 		}
 		for _, x := range rules {
 			occ.AddRule(x.Table, x.Priority, x.Mark, x.Mask)
+			if x.Protocol != route.Proto {
+				foreign.AddRule(x.Table, x.Priority, x.Mark, x.Mask)
+			}
 		}
 		r.snap.rules = append(r.snap.rules, rules...)
 	}
@@ -259,7 +261,16 @@ func (r *run) groups(cfg config.Config) []*group {
 func (r *run) allocate(groups []*group, occ *state.Occupied, cur *state.State) {
 	for _, g := range groups {
 		sg, ok := cur.Groups[g.cfg.Name]
-		if !ok {
+		if ok {
+			r.warnTaken(g.cfg.Name, sg)
+			if sg.UID != g.cfg.UID {
+				sg.Former = addOwner(sg.Former, state.Owner{User: sg.User, UID: sg.UID})
+			}
+			sg.Former = slices.DeleteFunc(slices.Clone(sg.Former), func(o state.Owner) bool { return o.UID == g.cfg.UID })
+			if len(sg.Former) == 0 {
+				sg.Former = nil
+			}
+		} else {
 			table, mark, prio, err := state.Allocate(occ, *cur)
 			if err != nil {
 				r.fail(g, "номера: %v", err)
@@ -270,6 +281,30 @@ func (r *run) allocate(groups []*group, occ *state.Occupied, cur *state.State) {
 		sg.User, sg.UID = g.cfg.User, g.cfg.UID
 		cur.Groups[g.cfg.Name] = sg
 		g.num = sg
+	}
+}
+
+func addOwner(list []state.Owner, o state.Owner) []state.Owner {
+	if slices.Contains(list, o) {
+		return list
+	}
+	return append(slices.Clone(list), o)
+}
+
+// warnTaken предупреждает, что номер группы из состояния занят чужим объектом; номер не меняется: смена сломала бы порядок без утечки.
+func (r *run) warnTaken(name string, sg state.Group) {
+	var what []string
+	if r.foreign.Tables[sg.Table] {
+		what = append(what, fmt.Sprintf("таблица %d", sg.Table))
+	}
+	if r.foreign.Prios[sg.Priority] || r.foreign.Prios[sg.Priority+1] {
+		what = append(what, fmt.Sprintf("приоритет %d", sg.Priority))
+	}
+	if r.foreign.MarkTaken(sg.Mark) {
+		what = append(what, fmt.Sprintf("метка %#x", sg.Mark))
+	}
+	if len(what) > 0 {
+		r.logf("группа %s: номера из состояния заняты чужими ip rule или rt_tables (%s); номера не меняются", name, strings.Join(what, ", "))
 	}
 }
 
@@ -543,13 +578,38 @@ func (r *run) removeGroups(cfg config.Config, cur *state.State) {
 		if !r.removeNetwork(name, sg) {
 			continue
 		}
-		if r.removeUnit(name, &sg) {
+		left := r.removeUnits(name, append([]state.Owner{{User: sg.User, UID: sg.UID}}, sg.Former...))
+		if len(left) == 0 {
 			delete(cur.Groups, name)
 			r.changed("группа %s: снята", name)
-		} else {
-			cur.Groups[name] = sg
+			continue
+		}
+		sg.User, sg.UID, sg.Former = left[0].User, left[0].UID, left[1:]
+		cur.Groups[name] = sg
+	}
+}
+
+// dropFormer снимает юниты прежних владельцев групп, у которых сменили user, когда юнит нового владельца уже работает.
+func (r *run) dropFormer(groups []*group, cur *state.State) {
+	for _, g := range groups {
+		sg, ok := cur.Groups[g.cfg.Name]
+		if g.failed || !ok || len(sg.Former) == 0 {
+			continue
+		}
+		sg.Former = r.removeUnits(g.cfg.Name, sg.Former)
+		cur.Groups[g.cfg.Name] = sg
+	}
+}
+
+// removeUnits снимает юниты группы у владельцев; результат - владельцы, у которых снять не вышло: запись состояния живёт, пока список не пуст.
+func (r *run) removeUnits(name string, owners []state.Owner) []state.Owner {
+	var left []state.Owner
+	for _, o := range owners {
+		if !r.removeUnit(name, o) {
+			left = append(left, o)
 		}
 	}
+	return left
 }
 
 func (r *run) removeNetwork(name string, sg state.Group) bool {
@@ -591,46 +651,55 @@ func (r *run) removeNetwork(name string, sg state.Group) bool {
 	return true
 }
 
-// removeUnit снимает юнит группы; false - запись состояния остаётся, чтобы следующий apply доделал снятие.
-func (r *run) removeUnit(name string, sg *state.Group) bool {
-	u, err := r.d.Lookup(sg.User)
-	if err != nil {
-		r.warnf("группа %s: пользователь %s: %v: юнит не снят", name, sg.User, err)
-		sg.UnitPending = true
+// removeUnit снимает юнит группы у владельца: Disable в менеджере (есть файл и менеджер), затем файл и ссылка; false - следующий apply повторит.
+func (r *run) removeUnit(name string, o state.Owner) bool {
+	unit := userunit.UnitName(name)
+	u, err := r.d.Lookup(o.User)
+	switch {
+	case errors.Is(err, config.ErrNoUser):
+		r.logf("группа %s: пользователя %s больше нет: юнит %s снимать не с чего", name, o.User, unit)
+		return true
+	case err != nil:
+		r.warnf("группа %s: пользователь %s: %v: юнит не снят", name, o.User, err)
+		return false
+	case u.UID != o.UID:
+		r.logf("группа %s: логин %s теперь принадлежит uid %d, а не %d: юнит %s прежнего пользователя не тронут", name, o.User, u.UID, o.UID, unit)
+		return true
+	}
+	present, err := r.d.Units.Check(u.Home, u.UID, name)
+	switch {
+	case errors.Is(err, userunit.ErrForeign):
+		r.logf("группа %s: файл юнита %s не от утилиты, не тронут", name, unit)
+		return true
+	case err != nil:
+		r.warnf("группа %s: юнит %s: %v", name, unit, err)
 		return false
 	}
-	unit := userunit.UnitName(name)
-	m, err := r.manager(u.UID)
-	if err == nil {
+	m, merr := r.manager(u.UID)
+	switch {
+	case merr == nil && present:
 		if err := m.Disable(r.ctx, unit); err != nil {
 			r.warnf("группа %s: выключение юнита %s: %v", name, unit, err)
-			sg.UnitPending = true
 			return false
 		}
+	case merr != nil && !errors.Is(merr, userunit.ErrNotRunning):
+		r.warnf("группа %s: менеджер пользователя %s: %v: юнит не снят", name, o.User, merr)
+		return false
 	}
-	removed, rerr := r.d.Units.Remove(u.Home, u.UID, name)
+	removed, err := r.d.Units.Remove(u.Home, u.UID, name)
 	switch {
-	case errors.Is(rerr, userunit.ErrForeign):
-		r.logf("группа %s: файл юнита %s не от утилиты, не удалён", name, unit)
-	case rerr != nil:
-		r.warnf("группа %s: удаление юнита %s: %v", name, unit, rerr)
-		sg.UnitPending = true
+	case errors.Is(err, userunit.ErrForeign):
+		r.logf("группа %s: файл юнита %s не от утилиты, не тронут", name, unit)
+		return true
+	case err != nil:
+		r.warnf("группа %s: удаление юнита %s: %v", name, unit, err)
 		return false
 	case removed:
-		r.changed("группа %s: удалён юнит %s", name, unit)
-	}
-	if err != nil {
-		if errors.Is(err, userunit.ErrNotRunning) {
-			r.logf("группа %s: менеджер пользователя %s не запущен: выключение юнита доделает следующий apply", name, sg.User)
-		} else {
-			r.warnf("группа %s: менеджер пользователя %s: %v", name, sg.User, err)
-		}
-		sg.UnitPending = true
-		return false
-	}
-	if removed {
-		if err := m.Reload(r.ctx); err != nil {
-			r.warnf("группа %s: перечитывание юнитов: %v", name, err)
+		r.changed("группа %s: удалён юнит %s пользователя %s", name, unit, o.User)
+		if merr == nil {
+			if err := m.Reload(r.ctx); err != nil {
+				r.warnf("группа %s: перечитывание юнитов: %v", name, err)
+			}
 		}
 	}
 	return true

@@ -76,6 +76,7 @@ type UserManagers interface {
 // UnitFiles - файлы юнитов slice в домашних каталогах.
 type UnitFiles interface {
 	Write(home string, uid, gid uint32, group string) (bool, error)
+	Check(home string, uid uint32, group string) (bool, error)
 	Remove(home string, uid uint32, group string) (bool, error)
 }
 
@@ -183,6 +184,10 @@ type liveUnits struct{}
 
 func (liveUnits) Write(home string, uid, gid uint32, group string) (bool, error) {
 	return userunit.WriteSlice(home, uid, gid, group)
+}
+
+func (liveUnits) Check(home string, uid uint32, group string) (bool, error) {
+	return userunit.CheckSlice(home, uid, group)
 }
 
 func (liveUnits) Remove(home string, uid uint32, group string) (bool, error) {
