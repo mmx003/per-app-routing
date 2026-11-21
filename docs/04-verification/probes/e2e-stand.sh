@@ -70,7 +70,7 @@ echo "== 1. первая установка: вход по ssh и sudo pa apply 
 login
 S 'sudo /usr/local/bin/pa apply >/tmp/apply1.out 2>&1; echo $? >/tmp/apply1.code'; ok "код apply" "$(S 'cat /tmp/apply1.code')" 0
 ok "хуки установлены (drop-in, сервис, таймер, скрипт NM; таймер)" "$(hooks_state)" "1111 active enabled"
-ok "исключение underlay WireGuard ставит утилита: udp sport = ListenPort wg0" "$(underlay)" совпадает
+ok "исключение underlay WireGuard ставит утилита: ListenPort и адрес peer wg0" "$(underlay)" совпадает
 S 'sudo systemctl start pa-e2e-loop.service'; sleep 8
 ok "группа идёт через выход (оракул)" "$(S "tail -1 $LOG | cut -d' ' -f2")" "grp=$EXIT_IP"; ok "вне группы - мимо выхода" "$(S "tail -1 $LOG | cut -d' ' -f3")" "plain=$PLAIN_IP"
 S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1; echo $? >/tmp/apply2.code'; ok "повторный apply: код" "$(S 'cat /tmp/apply2.code')" 0; ok "повторный apply: ничего не меняет" "$(S 'cat /tmp/apply2.out')" "изменений нет"
@@ -120,7 +120,7 @@ ok "после загрузки без входа user@1001 не запущен 
 ok "после загрузки без входа флагов открытых групп нет" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l')" 0
 echo "  ip rule группы после загрузки до входа: $(S 'ip rule | grep -c "proto 165"') (restore не вошедшего пользователя правил не строит, правила появятся при входе)"
 T2=$(vt); login; await_exit "$T2"; verdict "перезагрузка и первый вход" "$T1" "$T2" 1
-ok "после перезагрузки исключение underlay = ListenPort wg0" "$(underlay)" совпадает
+ok "после перезагрузки исключение underlay = ListenPort и адрес peer wg0" "$(underlay)" совпадает
 ok "состояние не менялось восстановлением" "$(S 'sudo cat /var/lib/per-app-routing/state.json | sha256sum | cut -c1-12')" "$BEFORE"
 
 echo "== 8. смена сети: выход упал и поднялся (с dispatcher и без него)"
