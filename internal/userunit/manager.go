@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"time"
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
@@ -18,6 +19,9 @@ import (
 var ErrNotRunning = errors.New("менеджер пользователя не запущен")
 
 const callLimit = 10 * time.Second
+
+// authLimit - переменная ради теста: молчащий сокет пользователя не должен вешать apply.
+var authLimit = callLimit
 
 // Status - состояние юнита в менеджере пользователя.
 type Status struct {
@@ -34,24 +38,40 @@ func statusFrom(props map[string]any) Status {
 // Client - соединение с менеджером systemd пользователя.
 type Client struct{ c *sd.Conn }
 
-// Dial подключается к закрытому сокету менеджера пользователя runDir/<uid>/systemd/private от root; сокета нет или отказ - ErrNotRunning.
+// Dial подключается к закрытому сокету менеджера пользователя от root; каталог сокета принадлежит пользователю, поэтому без симлинков и со сверкой SO_PEERCRED.
 func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 	sock := fmt.Sprintf("%s/%d/systemd/private", runDir, uid)
-	if _, err := os.Stat(sock); err != nil {
+	fi, err := os.Lstat(sock)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotRunning
 		}
 		return nil, err
 	}
+	if err := checkSocket(sock, fi, uid); err != nil {
+		return nil, err
+	}
 	c, err := sd.NewConnection(func() (*godbus.Conn, error) {
-		conn, err := godbus.Dial("unix:path="+sock, godbus.WithContext(ctx))
+		var d net.Dialer
+		nc, err := d.DialContext(ctx, "unix", sock)
 		if err != nil {
 			return nil, err
 		}
+		if err := checkPeer(nc, uid); err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		conn, err := godbus.NewConn(nc, godbus.WithContext(ctx))
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		_ = nc.SetDeadline(time.Now().Add(authLimit))
 		if err := conn.Auth([]godbus.Auth{godbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
+		_ = nc.SetDeadline(time.Time{})
 		return conn, nil
 	})
 	if err != nil {
@@ -62,6 +82,40 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 		return nil, fmt.Errorf("менеджер пользователя %d: %w", uid, err)
 	}
 	return &Client{c: c}, nil
+}
+
+func checkSocket(path string, fi os.FileInfo, uid uint32) error {
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("%s: не сокет (%s)", path, fi.Mode().Type())
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uid {
+		return fmt.Errorf("%s: владелец не uid %d", path, uid)
+	}
+	return nil
+}
+
+func checkPeer(nc net.Conn, uid uint32) error {
+	uc, ok := nc.(*net.UnixConn)
+	if !ok {
+		return errors.New("менеджер пользователя: соединение не unix")
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var cred *unix.Ucred
+	var cerr error
+	if err := raw.Control(func(fd uintptr) { cred, cerr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil {
+		return err
+	}
+	if cerr != nil {
+		return cerr
+	}
+	if cred.Uid != uid {
+		return fmt.Errorf("менеджер пользователя: собеседник uid %d, ожидался %d", cred.Uid, uid)
+	}
+	return nil
 }
 
 // Close закрывает соединение.

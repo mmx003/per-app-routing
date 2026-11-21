@@ -63,6 +63,19 @@ func TestPickIfaceFallsBackToFirstDevice(t *testing.T) {
 	}
 }
 
+func TestPickIfaceVPNWithoutTunnelIsInactive(t *testing.T) {
+	acs, devs := fixture()
+	vpn := acs[0]
+	vpn.Ip4, vpn.Ip6 = op("IP4Config/1"), "/"
+	if got := pickIface(vpn, devs); got != "" {
+		t.Fatalf("VPN без совпадения IP-конфигурации: %q, want пусто, а не родительский wlp3s0", got)
+	}
+	got := resolve([]string{"office-anyconnect"}, []activeConn{vpn}, devs)
+	if e := got["office-anyconnect"]; e.Active || e.Err != nil {
+		t.Fatalf("office-anyconnect = %+v, want не активно", e)
+	}
+}
+
 func TestPickIfaceFallsBackToInterfaceWhenNoIpInterface(t *testing.T) {
 	d := device{Path: op("Devices/1"), Ip4: op("IP4Config/1"), Iface: "eth0"}
 	if got := pickIface(activeConn{Ip4: op("IP4Config/1")}, []device{d}); got != "eth0" {

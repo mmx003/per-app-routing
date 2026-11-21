@@ -30,6 +30,7 @@ type Exit struct {
 type activeConn struct {
 	ID      string
 	State   uint32
+	Vpn     bool
 	Devices []dbus.ObjectPath
 	Ip4     dbus.ObjectPath
 	Ip6     dbus.ObjectPath
@@ -56,7 +57,8 @@ func obj(p map[string]dbus.Variant, k string) dbus.ObjectPath {
 func parseActive(p map[string]dbus.Variant) activeConn {
 	st, _ := p["State"].Value().(uint32)
 	devs, _ := p["Devices"].Value().([]dbus.ObjectPath)
-	return activeConn{ID: str(p, "Id"), State: st, Devices: devs, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config")}
+	vpn, _ := p["Vpn"].Value().(bool)
+	return activeConn{ID: str(p, "Id"), State: st, Vpn: vpn, Devices: devs, Ip4: obj(p, "Ip4Config"), Ip6: obj(p, "Ip6Config")}
 }
 
 func parseDevice(path dbus.ObjectPath, p map[string]dbus.Variant) device {
@@ -79,7 +81,8 @@ func pickIface(ac activeConn, devs []device) string {
 			}
 		}
 	}
-	if len(ac.Devices) == 0 {
+	// У VPN в Devices родительское устройство: подстановка выпустила бы группу мимо туннеля.
+	if ac.Vpn || len(ac.Devices) == 0 {
 		return ""
 	}
 	for _, d := range devs {

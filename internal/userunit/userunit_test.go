@@ -2,6 +2,8 @@ package userunit
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -316,6 +318,79 @@ func TestOwnershipChangesGoThroughDescriptors(t *testing.T) {
 func TestDialWithoutSocketIsNotRunning(t *testing.T) {
 	if _, err := Dial(t.Context(), t.TempDir(), 4242); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("err = %v, want ErrNotRunning", err)
+	}
+}
+
+func listenUnix(t *testing.T, path string) net.Listener {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l
+}
+
+func TestDialRefusesSymlinkedSocket(t *testing.T) {
+	dir := t.TempDir()
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса умещается в uint32
+	listenUnix(t, filepath.Join(dir, "real.sock"))
+	sys := filepath.Join(dir, fmt.Sprint(uid), "systemd")
+	if err := os.MkdirAll(sys, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real.sock"), filepath.Join(sys, "private")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Dial(t.Context(), dir, uid)
+	if err == nil || errors.Is(err, ErrNotRunning) || !strings.Contains(err.Error(), "не сокет") {
+		t.Fatalf("err = %v, want отказ: симлинк вместо сокета", err)
+	}
+}
+
+func TestDialRefusesSocketOfOtherOwner(t *testing.T) {
+	dir := t.TempDir()
+	other := uint32(os.Getuid()) + 1 // #nosec G115 -- uid процесса умещается в uint32
+	listenUnix(t, filepath.Join(dir, fmt.Sprint(other), "systemd", "private"))
+	_, err := Dial(t.Context(), dir, other)
+	if err == nil || errors.Is(err, ErrNotRunning) || !strings.Contains(err.Error(), "владелец") {
+		t.Fatalf("err = %v, want отказ: сокет чужого владельца", err)
+	}
+}
+
+func TestDialSilentSocketTimesOut(t *testing.T) {
+	old := authLimit
+	authLimit = 200 * time.Millisecond
+	t.Cleanup(func() { authLimit = old })
+	dir := t.TempDir()
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса умещается в uint32
+	listenUnix(t, filepath.Join(dir, fmt.Sprint(uid), "systemd", "private"))
+	start := time.Now()
+	if _, err := Dial(t.Context(), dir, uid); err == nil {
+		t.Fatal("молчащий сокет принят как менеджер")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Dial ждал %v", d)
+	}
+}
+
+func TestCheckPeerComparesUID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.sock")
+	listenUnix(t, path)
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	own := uint32(os.Getuid()) // #nosec G115 -- uid процесса умещается в uint32
+	if err := checkPeer(c, own); err != nil {
+		t.Fatalf("свой uid: %v", err)
+	}
+	if err := checkPeer(c, own+1); err == nil {
+		t.Fatal("чужой uid принят")
 	}
 }
 
