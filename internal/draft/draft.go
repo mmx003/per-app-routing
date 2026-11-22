@@ -3,8 +3,6 @@ package draft
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"slices"
 	"sort"
 
@@ -120,11 +118,7 @@ func (d *Draft) Base() []byte { return d.base }
 
 // Expect - значение --expect: sha256 прочитанного файла или none.
 func (d *Draft) Expect() string {
-	if !d.exists {
-		return "none"
-	}
-	s := sha256.Sum256(d.base)
-	return hex.EncodeToString(s[:])
+	return config.Sum(d.base, d.exists)
 }
 
 func (d *Draft) fileGroup(name string) (Group, bool) {

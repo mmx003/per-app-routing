@@ -86,6 +86,10 @@ func TestEveryScreenEndsWithItsKeyHints(t *testing.T) {
 	check("что изменится", "Enter применить", "Esc назад")
 	f.press("esc", "q")
 	f.m.Update(tea.WindowSizeMsg{Width: 70, Height: 30})
+	if ll := f.lastLine(); ll != "Enter да  Esc нет" {
+		t.Errorf("малое окно с вопросом: последняя строка %q", ll)
+	}
+	f.press("esc")
 	if ll := f.lastLine(); ll != "q выход" {
 		t.Errorf("малое окно: последняя строка %q", ll)
 	}
@@ -517,7 +521,8 @@ func TestAppliedFileEqualsDraftSetsStateByCode(t *testing.T) {
 	if f.m.dr.Dirty() || f.m.lastCode != 1 {
 		t.Fatalf("Dirty=%v code=%d", f.m.dr.Dirty(), f.m.lastCode)
 	}
-	f.mustHave("применено частично (код 1)", "применено (код 1)")
+	f.mustHave("применено частично (код 1)", "файл равен черновику, код 1", "или отказ sudo")
+	f.mustNot("применено (код 1)")
 	f.applyAndFinish(0, string(sent), true)
 	f.mustHave("применено (код 0)")
 	f.mustNot("частично")

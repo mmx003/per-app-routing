@@ -105,7 +105,7 @@ func TestRenderEditOfOwnGroupTouchesOnlyItsLines(t *testing.T) {
 func TestRenderDeleteInTheMiddleKeepsNeighboursAndCommentsOfNext(t *testing.T) {
 	d := open(t, mixed)
 	d.Delete("work")
-	want := strings.Replace(mixed, "  # моя\n  work:\n    user: alice\n    exit: Office\n    apps: [a, b]\n", "  # моя\n", 1)
+	want := strings.Replace(mixed, "  # моя\n  work:\n    user: alice\n    exit: Office\n    apps: [a, b]\n", "", 1)
 	if got := render(t, d); got != want {
 		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
 	}
@@ -368,6 +368,58 @@ func TestValidateReportsSharedAppsOfTwoOwnGroupsAndOversize(t *testing.T) {
 	big.Put(ga)
 	if errs := big.Validate(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "размер больше") {
 		t.Fatalf("Validate = %v, want ошибку размера", errs)
+	}
+}
+
+func TestRenderDeletedGroupTakesItsCommentAndKeepsCommentOfTheNextOne(t *testing.T) {
+	d := open(t, "groups:\n  # моя группа vpn\n  vpn:\n    user: alice\n    exit: x\n  # ещё боб\n  bob2:\n    user: bob\n    exit: y\n")
+	d.Delete("vpn")
+	want := "groups:\n  # ещё боб\n  bob2:\n    user: bob\n    exit: y\n"
+	if got := render(t, d); got != want {
+		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
+	}
+	// комментарий, отделённый пустой строкой, группе не принадлежит
+	d = open(t, "groups:\n  # о файле в целом\n\n  vpn:\n    user: alice\n    exit: x\n  bob2:\n    user: bob\n    exit: y\n")
+	d.Delete("vpn")
+	if got := render(t, d); got != "groups:\n  # о файле в целом\n\n  bob2:\n    user: bob\n    exit: y\n" {
+		t.Fatalf("комментарий вне группы пропал:\n%s", got)
+	}
+}
+
+func TestRenderEditedGroupKeepsItsCommentAndTrailingCommentOfEmptyGroupsSurvives(t *testing.T) {
+	d := open(t, "groups:\n  # моя группа\n  vpn:\n    user: alice\n    exit: x\n")
+	g, _ := d.Get("vpn")
+	g.Exit = "z"
+	d.Put(g)
+	if got := render(t, d); !strings.HasPrefix(got, "groups:\n  # моя группа\n  vpn:\n") || !strings.Contains(got, "exit: 'z'") {
+		t.Fatalf("комментарий изменённой группы потерян:\n%s", got)
+	}
+	for _, empty := range []string{"groups: {}  # пусто пока\n", "groups:  # пусто пока\n", "groups: null # пусто пока\n"} {
+		d := open0(t, empty)
+		d.Put(Group{Name: "w", User: "alice", Exit: "x", LAN: true, Strict: true})
+		got := render(t, d)
+		if !strings.HasPrefix(got, "groups:  # пусто пока\n") && !strings.HasPrefix(got, "groups: # пусто пока\n") {
+			t.Fatalf("%q: хвостовой комментарий потерян:\n%s", empty, got)
+		}
+		if _, errs := config.Parse("c", []byte(got), lookup); errs != nil {
+			t.Fatal(errs)
+		}
+	}
+	d = open(t, "groups:  # мои группы\n  vpn:\n    user: alice\n    exit: x\n")
+	d.Delete("vpn")
+	if got := render(t, d); got != "groups: {}  # мои группы\n" {
+		t.Fatalf("при удалении всех групп комментарий строки groups: %q", got)
+	}
+}
+
+func TestExpectIsTheSharedConfigSumOfReadFile(t *testing.T) {
+	file := "groups:\n  a:\n    user: alice\n    exit: x\n"
+	if d := open(t, file); d.Expect() != config.Sum([]byte(file), true) {
+		t.Fatalf("Expect %q не равен config.Sum", d.Expect())
+	}
+	d, errs := Open("c.yaml", nil, false, aliceUID, "alice", lookup)
+	if errs != nil || d.Expect() != config.NoFile {
+		t.Fatalf("Expect без файла %q %v", d.Expect(), errs)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -51,7 +52,7 @@ func (d *Draft) Render() ([]byte, error) {
 	if gv.Kind != yaml.MappingNode || len(gv.Content) == 0 {
 		// groups пуст (null или {}): строка ключа заменяется.
 		i := gk.Line - 1
-		return []byte(strings.Join(lines[:i], "") + "groups:\n" + groupsText(added, "  ", "    ") + strings.Join(lines[i+1:], "")), nil
+		return []byte(strings.Join(lines[:i], "") + "groups:" + lineComment(lines[i]) + "\n" + groupsText(added, "  ", "    ") + strings.Join(lines[i+1:], "")), nil
 	}
 	return []byte(d.splice(lines, doc, gk, gv, added)), nil
 }
@@ -118,6 +119,16 @@ func blockGroups(text string, doc *yaml.Node, gk, gv *yaml.Node) (string, error)
 // splitLines делит текст на строки с их переводами строки (последняя может быть без него).
 func splitLines(text string) []string { return strings.SplitAfter(text, "\n") }
 
+var trailingComment = regexp.MustCompile(`\s+#.*$`)
+
+// lineComment - хвостовой комментарий строки ключа groups (с пробелами перед ним) либо пусто.
+func lineComment(l string) string {
+	_, rest, _ := strings.Cut(l, ":")
+	return trailingComment.FindString(strings.TrimRight(rest, "\r\n"))
+}
+
+func isComment(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "#") }
+
 func blankOrComment(l string) bool {
 	t := strings.TrimSpace(l)
 	return t == "" || strings.HasPrefix(t, "#")
@@ -136,8 +147,8 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 		lines = lines[:n-1]
 	}
 	type entry struct {
-		name              string
-		start, body, tail int // строки [start, body) - сама группа, [body, tail) - пустые и комментарии перед следующей
+		name                    string
+		head, start, body, tail int // [head, start) - комментарии вплотную над ключом, [start, body) - сама группа, [body, tail) - пустые и прочие комментарии перед следующей
 	}
 	var es []entry
 	for i := 0; i+1 < len(gv.Content); i += 2 {
@@ -157,13 +168,24 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 			es[i].body--
 		}
 	}
+	for i := range es {
+		// комментарии строка в строку над ключом принадлежат группе и уходят с ней
+		floor := gk.Line
+		if i > 0 {
+			floor = es[i-1].body
+		}
+		es[i].head = es[i].start
+		for es[i].head > floor && isComment(lines[es[i].head-1]) {
+			es[i].head--
+		}
+	}
 	indent := strings.Repeat(" ", gv.Content[0].Column-1)
 	child := indent + "  "
 	if v := gv.Content[1]; v.Kind == yaml.MappingNode && v.Style&yaml.FlowStyle == 0 && len(v.Content) > 0 {
 		child = strings.Repeat(" ", v.Content[0].Column-1)
 	}
 	var b strings.Builder
-	b.WriteString(strings.Join(lines[:es[0].start], ""))
+	b.WriteString(strings.Join(lines[:es[0].head], ""))
 	kept := 0
 	for i, e := range es {
 		edit, edited := d.edits[e.name]
@@ -171,19 +193,23 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 		replaced := edited && own
 		switch {
 		case replaced && edit == nil:
-			// группа удалена: вырезается тело, хвост (комментарии следующей) остаётся
+			// группа удалена вместе с комментариями над ключом; остальное между группами остаётся
 		case replaced:
-			b.WriteString(groupsText([]Group{*edit}, indent, child))
+			b.WriteString(strings.Join(lines[e.head:e.start], "") + groupsText([]Group{*edit}, indent, child))
 			kept++
 		default:
-			b.WriteString(withNL(strings.Join(lines[e.start:e.body], "")))
+			b.WriteString(withNL(strings.Join(lines[e.head:e.body], "")))
 			kept++
 		}
 		if i == len(es)-1 && len(added) > 0 {
 			b.WriteString(groupsText(added, indent, child))
 			kept += len(added)
 		}
-		b.WriteString(strings.Join(lines[e.body:e.tail], ""))
+		next := e.tail
+		if i+1 < len(es) {
+			next = es[i+1].head
+		}
+		b.WriteString(strings.Join(lines[e.body:next], ""))
 	}
 	b.WriteString(strings.Join(lines[blockEnd:], ""))
 	out := b.String()
@@ -191,7 +217,7 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 		// все группы удалены: groups: {} (null Parse не принял бы за пустой набор)
 		ls := splitLines(out)
 		i := gk.Line - 1
-		return strings.Join(ls[:i], "") + "groups: {}\n" + strings.Join(ls[i+1:], "")
+		return strings.Join(ls[:i], "") + "groups: {}" + lineComment(ls[i]) + "\n" + strings.Join(ls[i+1:], "")
 	}
 	return out
 }

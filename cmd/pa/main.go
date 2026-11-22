@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/apply"
+	"per-app-routing/internal/config"
 	"per-app-routing/internal/grouprun"
 	"per-app-routing/internal/nm"
 	"per-app-routing/internal/tui"
@@ -126,15 +126,13 @@ func isTerminal(fd int) bool {
 	return err == nil
 }
 
-var expectSum = regexp.MustCompile("^(?i:none|[0-9a-f]{64})$")
-
 // runApplyStdin: ok=false - аргументы неверны, stdin не читается.
 func runApplyStdin(args []string, c commands) (code int, ok bool) {
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fromStdin := fs.Bool("from-stdin", false, "")
 	expect := fs.String("expect", "", "")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || !*fromStdin || !expectSum.MatchString(*expect) {
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || !*fromStdin || !config.ValidExpect(*expect) {
 		return 0, false
 	}
 	return c.applyStdin(context.Background(), *expect), true

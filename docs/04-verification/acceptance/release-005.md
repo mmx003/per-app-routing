@@ -22,7 +22,9 @@ relates_to: BR-007, ADR-0004, ADR-0005
 
 ## Гейты (машина разработчика)
 
-Дерево чистое на 7ea2904. Тесты - задетых пакетов; полный набор не гонялся.
+Бинарник и стенд - на 7ea2904 (раздел «Бинарник»). Гейты ниже прогнаны на дереве после правок по ревью (раздел «Правки после ревью») поверх a067508. Тесты - задетых пакетов; полный `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` на этом дереве не гонялся (шаг правки по находкам ограничен задетым); прогон полного набора на a067508 (до правок) сделало ревью - 24 пакета ok, exit 0. Прогон полного набора на итоговом коммите - за приёмкой.
+
+В команде тестов нет `CGO_ENABLED=0` намеренно: `-race` требует cgo (`CGO_ENABLED=0 go test -race` отвечает «go: -race requires cgo; enable cgo by setting CGO_ENABLED=1»), поэтому тесты идут с cgo по умолчанию, а `CGO_ENABLED=0` стоит только у сборки поставляемого бинарника (ADR-0004, п. 2).
 
 | Гейт | Команда | Исход |
 |---|---|---|
@@ -32,10 +34,24 @@ relates_to: BR-007, ADR-0004, ADR-0005
 | Формат | `gofmt -l .` | пусто |
 | Линтер | `go tool golangci-lint run` | 0 issues |
 | Тесты задетых пакетов, с гонками | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./cmd/... ./internal/draft ./internal/tui ./internal/apply ./internal/appbind ./internal/config ./internal/dropout ./internal/grouprun ./internal/userunit ./internal/nm ./internal/desktop` | все пакеты ok |
-| Покрытие операторов | `go test -cover` тех же пакетов | `internal/draft` 90.6%, `internal/tui` 82.5%, `cmd/pa` 69.3%, `internal/apply` 88.7% (`FromStdin` 100%, `fromStdin` 82.9%, `writeConfig` 50%), `internal/appbind` 98.1%, `internal/config` 90.6%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 68.0% |
+| Покрытие операторов | `go test -cover` тех же пакетов (после правок по ревью измерены `internal/draft`, `internal/tui`, `internal/apply`, `internal/config`) | `internal/draft` 90.9%, `internal/tui` 84.0%, `cmd/pa` 69.3%, `internal/apply` 89.1% (`FromStdin` 100%, `fromStdin` 85.0%, `writeConfig` 83.3%), `internal/appbind` 98.1%, `internal/config` 90.9%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 68.0% |
 | Зависимости | `go tool govulncheck ./...` | No vulnerabilities found |
 
-Не покрыты тестами и исполняются только сквозным прогоном: живые обёртки `tui.Live` (чтение конфига, NetworkManager, поиск ярлыков, менеджер systemd пользователя), `isTerminal` и живой `ui` в `cmd/pa`, ветки ошибок записи конфига в `writeConfig`. CI не гонялся: push запрещён.
+Не покрыты тестами и исполняются только сквозным прогоном: живые обёртки `tui.Live` (чтение конфига, NetworkManager, поиск ярлыков, менеджер systemd пользователя), `isTerminal` и живой `ui` в `cmd/pa`, отказ `os.Chmod` каталога конфига в `writeConfig` (отказы `Mkdir` и записи файла закреплены тестом). CI не гонялся: push запрещён.
+
+## Правки после ревью
+
+Правки поверх a067508 по находкам ревью; сквозной прогон стенда после них не повторялся (бинарник стенда - 7ea2904), затронутый стендом путь: `sudo.go` (`applyExec.Run`), сверка `--expect` (теперь одна функция `config.Sum`), запись черновика (`draft.Render`).
+
+- Малое окно: вопрос о выходе и удалении виден и отвечается в кадре «Увеличьте окно» (`model.frame`, `handleKey`).
+- Применение: SIGTERM и SIGHUP во время sudo снимают ожидание Enter, код убитого сигналом sudo - 128+N (`sudo.go`).
+- Списки выходов: курсор зажимается, когда профили NetworkManager обновились и список стал короче; кадр не падает при курсоре за концом любого экрана (`clampCur`, `compose`).
+- Сумма для `--expect` - одна функция `config.Sum` (и `config.NoFile`, `config.ValidExpect`) для `draft.Expect`, `tui.applied`, `apply.fromStdin` и разбора флага.
+- Сообщение после применения при коде не 0 и файле, равном черновику, не утверждает «применено».
+- Поиск ярлыков на экране группы набирает пробел; в мастере пробел отмечает ярлык - строка на шаге говорит, что поиск идёт одним словом.
+- `draft.Render`: комментарии строка в строку над ключом уходят с удалённой группой; хвостовой комментарий строки `groups:` сохраняется.
+- `config.ReadFile`: отказ на любом шаге чтения несёт причину для `errors.Is`.
+- Тесты: `review_fixes_test.go` (tui), `TestRenderDeleted*`, `TestRenderEdited*` (draft), `TestFromStdinConfigWriteFailure*` (apply), `sum_test.go` (config).
 
 ## Что закреплено тестами (без терминала и root)
 
@@ -52,7 +68,7 @@ relates_to: BR-007, ADR-0004, ADR-0005
 | Границы: `internal/tui` и `internal/draft` не тянут nftables, netlink и фазы apply; библиотека терминала - только в `internal/tui` и `cmd/pa`; `os/exec` в продуктовом коде - только `grouprun/run.go` и `tui/sudo.go` | `internal/tui/isolation_test.go`, `apply.TestProductCodeDoesNotSpawnProcesses` |
 | Общие механизмы после сведения: `dropout.Procs`, `SearchUser`, `userunit.RunningOutside`, `appbind.Plan.Warnings`, `nm.Live.Profiles`, поля ярлыка `Name`, `Type`, `NoDisplay` | тесты своих пакетов; прежние тесты `apply` и `grouprun` зелёные |
 
-Красным тесты показаны порчей целевой ветки (каждая порча откатывалась, тест краснел по своей причине): порог высоты окна снят; выход без вопроса при грязном черновике; исход не судится по файлу; чужая правка не переносит черновик; sudo при заменённом бинарнике; в argv вместо хеша `none`; SIGINT уходит в интерфейс при работающем sudo; код сигнала не 128+N; SIGTERM не пересылается; нет подсказки про права; сверка бинарника без inode; ненулевой код apply как ошибка запуска; скрытые ярлыки в списке; неоднозначный профиль не помечен; удаление без предупреждения и без `Delete`; root без терминала получает справку; короткий `--expect` принят; `--expect` без `--from-stdin` принят; отвергнутые префиксы без предупреждения; в `tui` добавлен импорт `route`, в `config` - `bubbletea`.
+Новые тесты правок по ревью показаны красными на a067508 (копия дерева без правок): вопрос о выходе в малом окне, ожидание Enter после SIGTERM и SIGHUP, паника кадра при сокращении списка выходов (`slice bounds out of range`), поиск фразы с пробелом, сообщение «применено» при коде 1, комментарии при удалении группы; запись конфига - порчей (`return CodeOK` вместо `CodePartial` у `Mkdir` и `atomicfile.Write`). Ранее красным показаны порчей целевой ветки (каждая порча откатывалась, тест краснел по своей причине): порог высоты окна снят; выход без вопроса при грязном черновике; исход не судится по файлу; чужая правка не переносит черновик; sudo при заменённом бинарнике; в argv вместо хеша `none`; SIGINT уходит в интерфейс при работающем sudo; код сигнала не 128+N; SIGTERM не пересылается; нет подсказки про права; сверка бинарника без inode; ненулевой код apply как ошибка запуска; скрытые ярлыки в списке; неоднозначный профиль не помечен; удаление без предупреждения и без `Delete`; root без терминала получает справку; короткий `--expect` принят; `--expect` без `--from-stdin` принят; отвергнутые префиксы без предупреждения; в `tui` добавлен импорт `route`, в `config` - `bubbletea`.
 
 ## Сквозной сценарий на VM 230: `e2e-tui.sh`
 

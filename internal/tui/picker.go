@@ -76,6 +76,7 @@ func (s *exitScreen) keys() []hint {
 func (s *exitScreen) view(m *model) ([]string, int) {
 	g, _ := m.dr.Get(s.group)
 	items := m.exitItems(g.Exit)
+	clampCur(&s.cur, len(items))
 	lines := append(m.header("Выход группы "+s.group), "")
 	cur := len(lines) + s.cur
 	return append(lines, exitLines(items, s.cur, g.Exit)...), cur
@@ -88,6 +89,7 @@ func (s *exitScreen) key(m *model, k tea.KeyPressMsg, kn string) tea.Cmd {
 		return nil
 	}
 	items := m.exitItems(g.Exit)
+	clampCur(&s.cur, len(items))
 	if nav(&s.cur, len(items), kn) {
 		return nil
 	}
@@ -186,6 +188,7 @@ func (l *appList) handle(m *model, group string, k tea.KeyPressMsg, kn string) b
 	if nav(&l.cur, len(rows), kn) {
 		return true
 	}
+	l.q.spaces = !l.multi // при множественном выборе Space отмечает ярлык
 	if kn == "space" && l.multi && l.cur < len(rows) && rows[l.cur].ok {
 		id := rows[l.cur].id
 		if l.sel == nil {

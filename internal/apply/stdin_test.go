@@ -60,7 +60,7 @@ func (w tripwire) Read([]byte) (int, error) {
 func TestFromStdinNotRootIsCode4BeforeReadingStdin(t *testing.T) {
 	e := newEnv(t, oneGroup)
 	e.euid = 1000
-	if code := e.fromStdin(tripwire{t}, NoFile); code != CodeNotRoot {
+	if code := e.fromStdin(tripwire{t}, config.NoFile); code != CodeNotRoot {
 		t.Fatalf("код %d, want %d", code, CodeNotRoot)
 	}
 	if !strings.Contains(e.stderr.String(), "нужен root") || len(e.f.log) != 0 || e.readConfig() != oneGroup {
@@ -93,7 +93,7 @@ func TestFromStdinEmptyOversizeAndInvalidConfigAreCode3WithoutTouchingSystem(t *
 
 func TestFromStdinExpectMismatchIsCode3AndFileIsUntouched(t *testing.T) {
 	e := newEnv(t, oneGroup)
-	for _, expect := range []string{sumOf("другой файл"), NoFile} {
+	for _, expect := range []string{sumOf("другой файл"), config.NoFile} {
 		if code := e.fromStdin(strings.NewReader(newGroup), expect); code != CodeConfig {
 			t.Fatalf("expect %.8s: код %d, want 3", expect, code)
 		}
@@ -166,7 +166,7 @@ func TestFromStdinWritesNewFile0644InNewDir0755EvenUnderUmask077(t *testing.T) {
 	e.paths.Config = filepath.Join(t.TempDir(), "per-app-routing", "config.yaml")
 	old := syscall.Umask(0o077)
 	defer syscall.Umask(old)
-	code := e.fromStdin(strings.NewReader(newGroup), NoFile)
+	code := e.fromStdin(strings.NewReader(newGroup), config.NoFile)
 	if code != CodeOK {
 		t.Fatalf("код %d, stderr %q", code, e.stderr.String())
 	}
@@ -228,6 +228,46 @@ func TestFromStdinFileStaysWhenApplyReturnsCode1(t *testing.T) {
 	}
 	if e.readConfig() != newGroup {
 		t.Fatalf("файл после кода 1: %q, want записанный", e.readConfig())
+	}
+}
+
+func TestFromStdinConfigWriteFailureIsCode1KeepsFileAndSkipsApply(t *testing.T) {
+	// каталога конфига нет, а его родителя тоже нет: Mkdir отказывает
+	e := newEnv(t, oneGroup)
+	e.paths.Config = filepath.Join(t.TempDir(), "нет", "per-app-routing", "config.yaml")
+	if code := e.fromStdin(strings.NewReader(newGroup), config.NoFile); code != CodePartial {
+		t.Fatalf("Mkdir: код %d, want 1", code)
+	}
+	if !strings.Contains(e.stderr.String(), "каталог конфига") || len(e.f.log) != 0 {
+		t.Fatalf("Mkdir: stderr %q вызовы %v", e.stderr.String(), e.f.log)
+	}
+	if _, err := os.Stat(e.paths.Config); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("файл появился: %v", err)
+	}
+
+	// каталог есть, но запись в него не вышла: atomicfile.Write отказывает
+	if os.Geteuid() == 0 {
+		t.Skip("root пишет в каталог без права записи")
+	}
+	w := newEnv(t, oneGroup)
+	dir := filepath.Join(filepath.Dir(w.paths.Config), "conf")
+	if err := os.Mkdir(dir, 0o755); err != nil { // #nosec G301 -- временный каталог теста
+		t.Fatal(err)
+	}
+	w.paths.Config = filepath.Join(dir, "config.yaml")
+	w.setConfig(oneGroup)
+	if err := os.Chmod(dir, 0o555); err != nil { // #nosec G302 -- каталог без записи - предмет теста
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }() // #nosec G302 -- вернуть каталогу доступ для очистки
+	if code := w.fromStdin(strings.NewReader(newGroup), sumOf(oneGroup)); code != CodePartial {
+		t.Fatalf("запись: код %d, want 1", code)
+	}
+	if !strings.Contains(w.stderr.String(), "запись конфига") || len(w.f.log) != 0 {
+		t.Fatalf("запись: stderr %q вызовы %v", w.stderr.String(), w.f.log)
+	}
+	if got := w.readConfig(); got != oneGroup {
+		t.Fatalf("прежний файл изменён: %q", got)
 	}
 }
 

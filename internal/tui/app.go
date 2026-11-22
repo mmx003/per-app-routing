@@ -61,7 +61,7 @@ func onSignal(s os.Signal, p program) (code int) {
 		return 0
 	case syscall.SIGTERM, syscall.SIGHUP:
 		if hub.running.Load() {
-			hubSignal(s)
+			hubQuit(s)
 		}
 		go p.Quit()
 		return codeSignal0 + int(sig)

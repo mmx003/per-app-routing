@@ -73,6 +73,7 @@ func (w *wizard) view(m *model) ([]string, int) {
 		case m.nmErr != nil:
 			lines = append(lines, "выбор выхода недоступен: NetworkManager не отвечает")
 		default:
+			clampCur(&w.exit, len(items))
 			cur = len(lines) + w.exit
 			lines = append(lines, exitLines(items, w.exit, w.g.Exit)...)
 			if w.err != "" {
@@ -88,6 +89,7 @@ func (w *wizard) view(m *model) ([]string, int) {
 		}
 	case stApps:
 		ls, c := w.apps.lines(m, "")
+		lines = append(lines, "Поиск идёт одним словом: Space отмечает ярлык, а не вводит пробел.")
 		cur = len(lines) + c
 		lines = append(lines, ls...)
 	case stSummary:
@@ -152,7 +154,9 @@ func (w *wizard) key(m *model, k tea.KeyPressMsg, kn string) tea.Cmd {
 			w.name.handle(k.Text, kn)
 		}
 	case stExit:
-		if !nav(&w.exit, len(m.exitItems("")), kn) && kn == "enter" {
+		n := len(m.exitItems(""))
+		clampCur(&w.exit, n)
+		if !nav(&w.exit, n, kn) && kn == "enter" {
 			w.next(m)
 		}
 	case stLAN:

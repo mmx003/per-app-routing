@@ -139,6 +139,9 @@ func (e *notExistError) Error() string { return "нет конфига " + e.pat
 
 func (e *notExistError) Is(target error) bool { return target == fs.ErrNotExist }
 
+// ioError - отказ ввода-вывода на любом шаге чтения: причина доступна errors.Is.
+func ioError(path string, err error) *Error { return &Error{Path: path, Msg: err.Error(), Err: err} }
+
 // ReadFile читает файл конфига с проверкой по открытому дескриптору (обычный файл, владелец, права, размер); разбор - Parse.
 func ReadFile(path string, o ReadOptions) ([]byte, error) {
 	flags := os.O_RDONLY
@@ -153,12 +156,12 @@ func ReadFile(path string, o ReadOptions) ([]byte, error) {
 		case o.NoFollow && errors.Is(err, syscall.ELOOP):
 			return nil, &Error{Path: path, Msg: "симлинк: конфиг не перезаписывается"}
 		}
-		return nil, &Error{Path: path, Msg: err.Error(), Err: err}
+		return nil, ioError(path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, &Error{Path: path, Msg: err.Error()}
+		return nil, ioError(path, err)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	switch {
@@ -175,7 +178,7 @@ func ReadFile(path string, o ReadOptions) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxSize+1))
 	if err != nil {
-		return nil, &Error{Path: path, Msg: err.Error()}
+		return nil, ioError(path, err)
 	}
 	if len(data) > MaxSize {
 		return nil, &Error{Path: path, Msg: fmt.Sprintf("размер больше %d байт", MaxSize)}

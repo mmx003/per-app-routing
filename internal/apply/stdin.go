@@ -2,8 +2,6 @@ package apply
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -16,10 +14,7 @@ import (
 	"per-app-routing/internal/state"
 )
 
-// NoFile - значение expect у FromStdin: файла конфига не должно быть.
-const NoFile = "none"
-
-// FromStdin - `pa apply --from-stdin --expect X`: проверяет конфиг со stdin как файл целиком, под блокировкой состояния сверяет sha256 текущего файла с expect (NoFile - файла нет), пишет его атомарно (root:root 0644) и применяет как обычный apply; файл остаётся при любом коде apply. Коды Run; 3 - конфиг не принят или файл изменён после чтения, 1 - блокировка занята или запись не вышла.
+// FromStdin - `pa apply --from-stdin --expect X`: проверяет конфиг со stdin как файл целиком, под блокировкой состояния сверяет sha256 текущего файла с expect (config.NoFile - файла нет), пишет его атомарно (root:root 0644) и применяет как обычный apply; файл остаётся при любом коде apply. Коды Run; 3 - конфиг не принят или файл изменён после чтения, 1 - блокировка занята или запись не вышла.
 func FromStdin(ctx context.Context, d Deps, p Paths, in io.Reader, expect string) int {
 	r := newRun(ctx, d, p, Mode{})
 	defer r.closeManagers()
@@ -60,17 +55,15 @@ func (r *run) fromStdin(in io.Reader, expect string) int {
 	}
 	defer unlock()
 	cur, err := config.ReadFile(r.p.Config, config.ReadOptions{OwnerUID: r.d.OwnerUID, NoFollow: true})
-	sum := NoFile
+	exists := true
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		exists = false
 	case err != nil:
 		r.logf("%v", err)
 		return CodeConfig
-	default:
-		s := sha256.Sum256(cur)
-		sum = hex.EncodeToString(s[:])
 	}
-	if !strings.EqualFold(sum, expect) {
+	if !strings.EqualFold(config.Sum(cur, exists), expect) {
 		r.logf("конфиг изменён после чтения, откройте интерфейс заново")
 		return CodeConfig
 	}

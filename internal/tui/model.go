@@ -3,8 +3,6 @@ package tui
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -13,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"per-app-routing/internal/appbind"
+	"per-app-routing/internal/config"
 	"per-app-routing/internal/desktop"
 	"per-app-routing/internal/draft"
 	"per-app-routing/internal/dropout"
@@ -187,6 +186,10 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		return m.requestQuit()
 	}
 	if m.small() {
+		// Вопрос (выход, удаление) отвечается и в малом окне: он уже на экране в кадре просьбы.
+		if _, ok := m.top().(*confirmScreen); ok {
+			return m.top().key(m, k, kn)
+		}
 		if kn == "q" {
 			return m.requestQuit()
 		}
@@ -304,14 +307,6 @@ func (m *model) missingApps(g draft.Group) []string {
 	return out
 }
 
-func sumOf(data []byte, exists bool) string {
-	if !exists {
-		return "none"
-	}
-	s := sha256.Sum256(data)
-	return hex.EncodeToString(s[:])
-}
-
 // startApply: проверка бинарника и один процесс sudo; терминал уступается на время его работы.
 func (m *model) startApply() tea.Cmd {
 	exe, err := m.d.Exe()
@@ -355,7 +350,11 @@ func (m *model) applied(msg appliedMsg) tea.Cmd {
 		}
 		m.lastCode = msg.code
 		m.info = fmt.Sprintf("применено (код %d)", msg.code)
-	case sumOf(data, exists) != m.sentSum:
+		if msg.code != 0 {
+			// файл мог совпасть с черновиком и до запуска: тогда код - возможно отказ sudo
+			m.info = fmt.Sprintf("файл равен черновику, код %d: код apply или отказ sudo, см. вывод", msg.code)
+		}
+	case config.Sum(data, exists) != m.sentSum:
 		if errs := m.dr.Rebase(data, exists); errs != nil {
 			m.info = "конфиг изменён после чтения и не разобран: " + errs[0].Error()
 			return nil
@@ -390,15 +389,25 @@ func (m *model) frame() string {
 		return "загрузка…"
 	}
 	if m.small() {
-		body := fmt.Sprintf("Увеличьте окно: нужно не меньше %d×%d, сейчас %d×%d", minW, minH, m.w, m.h)
-		return body + strings.Repeat("\n", max(0, m.avail()-1)) + "\n" + renderHints([]hint{{"q", "выход"}}, m.w)
+		lines := []string{fmt.Sprintf("Увеличьте окно: нужно не меньше %d×%d, сейчас %d×%d", minW, minH, m.w, m.h)}
+		keys := []hint{{"q", "выход"}}
+		if c, ok := m.top().(*confirmScreen); ok {
+			body, _ := c.view(m)
+			lines, keys = append(append(lines, ""), body...), c.keys()
+		}
+		return m.compose(lines, -1, keys)
 	}
 	lines, cur := m.top().view(m)
+	return m.compose(lines, cur, m.top().keys())
+}
+
+// compose - кадр: окно высотой avail вокруг курсора (cur за концом списка зажимается), строки по ширине, подсказки последней строкой.
+func (m *model) compose(lines []string, cur int, keys []hint) string {
 	n := m.avail()
 	if len(lines) > n {
 		start := 0
 		if cur >= n {
-			start = cur - n + 1
+			start = min(cur-n+1, len(lines)-n)
 		}
 		lines = lines[start : start+n]
 	}
@@ -408,7 +417,7 @@ func (m *model) frame() string {
 	for len(lines) < n {
 		lines = append(lines, "")
 	}
-	return strings.Join(lines, "\n") + "\n" + renderHints(m.top().keys(), m.w)
+	return strings.Join(lines, "\n") + "\n" + renderHints(keys, m.w)
 }
 
 // renderHints - подсказки одной строкой; не влезшие срезаются с «…».

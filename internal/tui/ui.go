@@ -38,6 +38,9 @@ func wrapLines(lines []string, w int) []string {
 	return out
 }
 
+// clampCur зажимает курсор в список из n строк: профили NetworkManager обновляются по тику, и список может стать короче.
+func clampCur(cur *int, n int) { *cur = max(0, min(*cur, n-1)) }
+
 // nav двигает курсор по списку из n строк; true - клавиша была навигацией.
 func nav(cur *int, n int, kn string) bool {
 	switch kn {
@@ -59,8 +62,11 @@ func nav(cur *int, n int, kn string) bool {
 	return true
 }
 
-// input - строка ввода: символы из события, Backspace стирает.
-type input struct{ r []rune }
+// input - строка ввода: символы из события, Backspace стирает; пробел набирается, если spaces.
+type input struct {
+	r      []rune
+	spaces bool
+}
 
 func (in *input) String() string { return string(in.r) }
 
@@ -71,7 +77,7 @@ func (in *input) handle(text, kn string) bool {
 			in.r = in.r[:len(in.r)-1]
 		}
 		return true
-	case text != "" && kn != "space":
+	case text != "" && (kn != "space" || in.spaces):
 		in.r = append(in.r, []rune(text)...)
 		return true
 	}
