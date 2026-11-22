@@ -9,6 +9,7 @@
 ## Сборка и гейты
 
 - Сборка: `CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...` — статические бинарники (ADR-0004); Go 1.27, `GOTOOLCHAIN=local`
+- Пакет deb: `sh packaging/deb/build.sh [версия] [amd64|arm64]` → `dist/`; версия — файл `VERSION`
 - Проверка типов и статический анализ: `go vet ./...`
 - Линтер и формат: `go tool golangci-lint run` (`.golangci.yml`, версия в `go.mod`)
 - Тесты: `go test -race ./...`; root-проверки — `docs/04-verification/probes/`
@@ -19,8 +20,9 @@
 
 - `.cyborg/passport/` — Паспорт продукта «Зачем и для кого» — источник, из которого перенесены BRD и ADR корпуса
 - `docs/` — Корпус документации: BRD продукта, ADR, счётчики номеров; пути по ключам .docs_layout
-- `cmd/pa/` — команда утилиты (без аргументов - интерфейс, `version`, `run`, `apply`, `apply --from-stdin --expect`); `cmd/pa-nftprobe/` — живая проверка правил nftables (root); `cmd/pa-applyprobe/` — `apply` с выходами из аргументов для пробы `docs/04-verification/probes/apply-check.sh` (root)
-- `internal/apply/` — `pa apply`: фазы приведения системы к конфигу и порядок без утечки (config.md, ADR-0001..0003)
+- `cmd/pa/` — команда утилиты (без аргументов - интерфейс, `version`, `run`, `apply`, `apply --from-stdin --expect`, `uninstall`); `cmd/pa-nftprobe/` — живая проверка правил nftables (root); `cmd/pa-applyprobe/` — `apply` с выходами из аргументов для пробы `docs/04-verification/probes/apply-check.sh` (root)
+- `packaging/deb/` — пакет deb: build.sh, postinst/prerm/postrm, README.Debian (packaging.md)
+- `internal/apply/` — `pa apply` и `pa uninstall`: фазы приведения системы к конфигу и порядок без утечки (config.md, ADR-0001..0003)
 - `internal/tui/` — интерфейс `pa` без аргументов (Bubble Tea, ADR-0005): экраны, мастер, запуск одного `sudo pa apply --from-stdin`; систему не меняет
 - `internal/draft/` — черновик правок конфига поверх файла, построчная запись с сохранением чужих групп, отчёт «что изменится»
 - `internal/config/` — разбор и проверка `/etc/per-app-routing/config.yaml`; формат — `docs/03-architecture/design/config.md`

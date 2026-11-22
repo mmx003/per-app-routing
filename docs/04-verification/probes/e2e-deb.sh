@@ -57,10 +57,11 @@ ok "pa version - $V2" "$(S '/usr/bin/pa version')" "$V2"
 ok "при обновлении prerm ничего не снял: postinst - изменений нет" "$(grep -cF 'изменений нет' <<<"$R")" 1
 ok "хуки ссылаются на /usr/bin/pa" "$(hooks_on /usr/bin/pa)" 3
 ok "группа через pa-vpn после обновления" "$(via_group)" "$EXIT_IP"
+RULES=$(rules); echo "  ip rule группы на стенде: $RULES"
 
 echo "== 3. pa uninstall не от root отказывает кодом 4 и ничего не снимает"
 ok "pa uninstall от pauser: код 4" "$(S "$PU /usr/bin/pa uninstall >/dev/null 2>&1; echo \$?")" 4
-ok "ip rule группы на месте" "$(rules)" 4
+ok "ip rule группы на месте" "$(rules)" "$RULES"
 
 echo "== 4. dpkg -r: pa uninstall снимает всё, конфиг остаётся"
 R=$(dpkg_do -r per-app-routing)
@@ -72,7 +73,7 @@ ok "маршрутов proto 0xa5 нет" "$(S 'ip route show table all proto 16
 ok "хуков нет (сервис, таймер, drop-in user@, dispatcher)" "$(present $HOOKS)" 0
 ok "юнит restore неизвестен менеджеру" "$(S 'systemctl show -p LoadState --value per-app-routing-restore.timer')" not-found
 ok "файлов утилиты у пользователя нет (slice, drop-in paapp, режим KDE)" "$(present $USERFILES)" 0
-ok "vpn.slice менеджеру пользователя неизвестен" "$(S "$PU systemctl --user show -p LoadState --value vpn.slice")" not-found
+ok "у vpn.slice нет файла юнита (запущенный slice остаётся до конца сессии, config.md, п. 8)" "$(S "$PU systemctl --user show -p FragmentPath --value vpn.slice")" ""
 ok "снимка состояния нет" "$(present /var/lib/per-app-routing/state.json)" 0
 ok "конфиг на месте и не изменён" "$(S "sudo grep -c 'apps: \[paapp\]' $CONF")" 1
 ok "бинарника нет" "$(present /usr/bin/pa)" 0

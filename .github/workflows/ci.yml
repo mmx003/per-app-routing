@@ -15,6 +15,8 @@ jobs:
       - name: build (статический бинарник)
         run: CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
       - run: go vet ./...
+      - name: пакет deb
+        run: sh packaging/deb/build.sh && dpkg-deb -I dist/*.deb
       - name: окружение для netns-тестов
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
