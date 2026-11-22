@@ -643,3 +643,15 @@ func TestSliceOfCgroup(t *testing.T) {
 		}
 	}
 }
+
+func TestEscapeExecDoublesDollarOnly(t *testing.T) {
+	in := []string{"/usr/bin/busctl", "--user", "$HOME", "${X}", "a$$b", "100%", "обычный текст", ""}
+	want := []string{"/usr/bin/busctl", "--user", "$$HOME", "$${X}", "a$$$$b", "100%", "обычный текст", ""}
+	got := escapeExec(in)
+	if !slices.Equal(got, want) {
+		t.Fatalf("escapeExec = %q, want %q", got, want)
+	}
+	if in[2] != "$HOME" {
+		t.Fatal("входной срез изменён")
+	}
+}

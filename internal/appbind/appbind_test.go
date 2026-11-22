@@ -212,3 +212,166 @@ func TestEnvContentIsMarked(t *testing.T) {
 		t.Fatalf("содержимое %q", data)
 	}
 }
+
+func TestValidPrefix(t *testing.T) {
+	for _, p := range []string{"app-vscode-.scope", "app-new-code-.service", "app-new-code@.service", "a-.scope", "0-.scope", "app-org.kde.kate-.scope", "app-a:b_c-.scope", `app-a\x2db-.scope`, "App-X-.scope"} {
+		if err := ValidPrefix(p); err != nil {
+			t.Errorf("%q: %v", p, err)
+		}
+	}
+	for _, p := range []string{
+		"", "app-x", "app-x.scope", "app-x-.slice", "app-x@.scope", "-x-.scope", ".x-.scope", "app x-.scope", "app/x-.scope",
+		"app-x-.scope.d", "app-x-1.scope", "app-я-.scope", "app-x-.scope\n", "@.service", "-.scope", "app-x-.desktop",
+		"app-" + strings.Repeat("a", 260) + "-.scope",
+	} {
+		if ValidPrefix(p) == nil {
+			t.Errorf("%q принят", p)
+		}
+	}
+	if err := ValidPrefix("app-" + strings.Repeat("a", 251) + "-.scope"); err == nil || !strings.Contains(err.Error(), "255") {
+		t.Errorf("длина имени каталога: %v", err)
+	}
+}
+
+func TestUnitBase(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"app-x-1.scope":   {"app-x-1", "scope"},
+		"app-x@a.service": {"app-x@a", "service"},
+		"vpn.slice":       {"vpn.slice", ""},
+		"x.scope.d":       {"x.scope.d", ""},
+		"":                {"", ""},
+	} {
+		if b, typ := UnitBase(in); b != want[0] || typ != want[1] {
+			t.Errorf("UnitBase(%q) = %q, %q, want %v", in, b, typ, want)
+		}
+	}
+}
+
+func TestComponentEndsTakesOnlyWholeComponents(t *testing.T) {
+	for _, c := range []struct {
+		base, id string
+		want     []int
+	}{
+		{"app-code-1", "code", []int{8}},
+		{"app-vscode-1", "code", nil},
+		{"app-codec-1", "code", nil},
+		{"code", "code", []int{4}},
+		{"code-1", "code", []int{4}},
+		{"app-new-code", "code", []int{12}},
+		{"app-code@abc", "code", []int{8}},
+		{"app-org.kde.kate-1", "kate", []int{16}},
+		{"app-org.kde.kate-1", "org.kde.kate", []int{16}},
+		{"app-code-code-2", "code", []int{8, 13}},
+		{"app-code", "", nil},
+		{"app-co", "code", nil},
+		{`app-a\x2db-1`, "a-b", nil},
+		{`app-a\x2db-1`, `a\x2db`, []int{10}},
+	} {
+		if got := ComponentEnds(c.base, c.id); !slices.Equal(got, c.want) {
+			t.Errorf("ComponentEnds(%q, %q) = %v, want %v", c.base, c.id, got, c.want)
+		}
+	}
+}
+
+func TestHasComponentEscapesIDAndIgnoresUnitSuffix(t *testing.T) {
+	for _, c := range []struct {
+		name, id string
+		want     bool
+	}{
+		{"app-code-.scope", "code", true},
+		{"app-code@.service", "code", true},
+		{"app-vscode-.scope", "code", false},
+		{"app-patest-desk-1.scope", "patest-desk", false},
+		{`app-patest\x2ddesk-1.scope`, "patest-desk", true},
+		{"app-new-code.scope", "scope", false},
+		{"app-new-code", "code", true},
+	} {
+		if got := HasComponent(c.name, c.id); got != c.want {
+			t.Errorf("HasComponent(%q, %q) = %v", c.name, c.id, got)
+		}
+	}
+}
+
+func TestUnescapeInvertsEscape(t *testing.T) {
+	for _, id := range []string{"discord", "patest-desk", "a+b", "org.kde.kate", "a_b:c", "x y"} {
+		if got := Unescape(Escape(id)); got != id {
+			t.Errorf("Unescape(Escape(%q)) = %q", id, got)
+		}
+	}
+	for in, want := range map[string]string{`a\xZZb`: `a\xZZb`, `a\x2`: `a\x2`, `a\`: `a\`, `\x41`: "A"} {
+		if got := Unescape(in); got != want {
+			t.Errorf("Unescape(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestComputePrefixClaimsDirectoryOfItsGroup(t *testing.T) {
+	p := Compute([]GroupApps{{Name: "vpn", Apps: []string{"code"}, Prefixes: []string{"app-new-code-.scope", "app-new-code@.service"}}}, nil)
+	for dir, section := range map[string]string{"app-new-code-.scope.d": "Scope", "app-new-code@.service.d": "Service"} {
+		w, ok := p.Want[dir]
+		if !ok || w.Group != "vpn" || w.Section != section || !w.Prefix || w.ID != "code" {
+			t.Errorf("%s: %+v, %v", dir, w, ok)
+		}
+	}
+	if len(p.Rejected) != 0 || len(p.Want) != 6 {
+		t.Fatalf("Want %v, Rejected %v", dirsOf(p), p.Rejected)
+	}
+}
+
+func TestComputeRejectsPrefixWithoutIDOfGroup(t *testing.T) {
+	p := Compute([]GroupApps{
+		{Name: "vpn", Apps: []string{"code"}, Prefixes: []string{"app-other-.scope", "app-gnome-.scope", "app-vscode-.scope", "bad", "app-new-code-.scope"}},
+		{Name: "bare", Prefixes: []string{"app-new-code-.scope"}},
+	}, nil)
+	want := []Rejected{{"bare", "app-new-code-.scope"}, {"vpn", "app-other-.scope"}, {"vpn", "app-gnome-.scope"}, {"vpn", "app-vscode-.scope"}, {"vpn", "bad"}}
+	if !slices.Equal(p.Rejected, want) {
+		t.Fatalf("Rejected = %v, want %v", p.Rejected, want)
+	}
+	if _, ok := p.Want["app-new-code-.scope.d"]; !ok || len(p.Conflicts) != 0 {
+		t.Fatalf("Want %v, Conflicts %v", dirsOf(p), p.Conflicts)
+	}
+	for d := range p.Want {
+		if strings.Contains(d, "other") || strings.Contains(d, "bad") || strings.Contains(d, "app-vscode-.scope.d") {
+			t.Errorf("записан %s", d)
+		}
+	}
+}
+
+func TestComputePrefixEqualToSetDirectoryIsNotConflict(t *testing.T) {
+	p := Compute([]GroupApps{{Name: "vpn", Apps: []string{"code"}, Prefixes: []string{"app-code-.scope"}}}, nil)
+	if got, want := dirsOf(p), idDirs("code"); !slices.Equal(got, want) || len(p.Conflicts) != 0 {
+		t.Fatalf("Want %v, Conflicts %v", got, p.Conflicts)
+	}
+}
+
+func TestComputePrefixOfTwoGroupsIsConflictMarkedPrefix(t *testing.T) {
+	p := Compute([]GroupApps{
+		{Name: "a", Apps: []string{"code"}, Prefixes: []string{"app-code.x-.scope"}},
+		{Name: "b", Apps: []string{"code.x"}},
+	}, nil)
+	if len(p.Conflicts) != 1 {
+		t.Fatalf("Conflicts = %+v", p.Conflicts)
+	}
+	c := p.Conflicts[0]
+	if c.Dir != "app-code.x-.scope.d" || !slices.Equal(c.Groups, []string{"a", "b"}) || !c.Prefix {
+		t.Fatalf("Conflict = %+v", c)
+	}
+	if _, ok := p.Want[c.Dir]; ok {
+		t.Fatal("конфликтный каталог в Want")
+	}
+}
+
+func TestComputePrefixUsesNeighborIDOnlyWhenScanSucceeded(t *testing.T) {
+	ix := desktop.IndexOf([]desktop.Entry{{ID: "chrome", Key: "exe:/opt/c"}, {ID: "chrome-incognito", Key: "exe:/opt/c"}}, nil)
+	g := []GroupApps{{Name: "vpn", Apps: []string{"chrome"}, Prefixes: []string{"app-new-chrome\\x2dincognito-.scope"}}}
+	if p := ComputeScanned(g, ix, true); len(p.Rejected) != 0 {
+		t.Fatalf("сосед при удавшемся поиске: Rejected = %v", p.Rejected)
+	}
+	if p := ComputeScanned(g, ix, false); len(p.Rejected) != 1 {
+		t.Fatalf("сосед при неудавшемся поиске принят: Rejected = %v", p.Rejected)
+	}
+	own := []GroupApps{{Name: "vpn", Apps: []string{"chrome"}, Prefixes: []string{"app-new-chrome-.scope"}}}
+	if p := ComputeScanned(own, ix, false); len(p.Rejected) != 0 {
+		t.Fatalf("id из apps при неудавшемся поиске отклонён: %v", p.Rejected)
+	}
+}

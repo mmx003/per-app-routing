@@ -18,12 +18,13 @@ var triggerIgnored = []string{"pre-up", "pre-down", "hostname", "connectivity-ch
 
 func pendingPath(p Paths) string { return filepath.Join(p.RunDir, "pending") }
 
-// Restore - режим восстановления: для одного uid один проход (хук user@), для всех - цикл, пока приходят события сети (сервис сверки и таймер).
+// Restore - режим восстановления: для одного uid один проход (хук user@), для всех - поиск выпавших первым шагом и цикл, пока приходят события сети (сервис сверки и таймер).
 func Restore(ctx context.Context, d Deps, p Paths, mode Mode) int {
 	mode.Restore = true
 	if mode.UID != nil {
 		return Run(ctx, d, p, mode)
 	}
+	dropCode := d.restoreDropouts(ctx, p)
 	code := CodeOK
 	for range maxRestoreRounds {
 		_ = os.Remove(pendingPath(p))
@@ -32,7 +33,7 @@ func Restore(ctx context.Context, d Deps, p Paths, mode Mode) int {
 			break
 		}
 	}
-	return code
+	return max(code, dropCode)
 }
 
 // Close закрывает группы пользователя до старта его менеджера: снимает флаги, без блокировки и сети.

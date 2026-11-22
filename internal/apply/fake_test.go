@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net"
 	"net/netip"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -20,6 +22,7 @@ import (
 
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/desktop"
+	"per-app-routing/internal/dropout"
 	"per-app-routing/internal/marker"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
@@ -34,6 +37,26 @@ const (
 	wlpIdx = 2
 	vpnIdx = 3
 )
+
+// transientCall - запуск транзиентной службы: пользователь, имя и команда.
+type transientCall struct {
+	uid  uint32
+	name string
+	argv []string
+}
+
+// faultFS - дерево cgroup со сбоем чтения заданных путей.
+type faultFS struct {
+	fs.FS
+	fail map[string]error
+}
+
+func (f faultFS) Open(name string) (fs.File, error) {
+	if err := f.fail[name]; err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	return f.FS.Open(name)
+}
 
 // fake - подставная система: помнит свои объекты и пишет журнал изменяющих вызовов.
 type fake struct {
@@ -73,6 +96,10 @@ type fake struct {
 	envMod   map[uint32]time.Time            // время изменения файла режима службы
 	live     map[uint32][]userunit.UnitSlice // работающие юниты приложений менеджера пользователя
 
+	cg        fstest.MapFS     // дерево cgroup: каталоги пользователей user@<uid>.service
+	cgFail    map[string]error // путь дерева -> сбой Open
+	transient []transientCall  // транзиентные службы, запущенные в менеджерах пользователей
+
 	ruleAddErr error
 	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
 	dialErr    map[uint32]error
@@ -87,6 +114,8 @@ func newFake() *fake {
 		links:    map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
 		fail:     map[string]error{},
 		dialErr:  map[uint32]error{},
+		cg:       fstest.MapFS{},
+		cgFail:   map[string]error{},
 		exits:    map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
 		running:  map[uint32]bool{1000: true, 1001: true},
 		status:   map[string]userunit.Status{},
@@ -445,6 +474,28 @@ func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
 
 func (m *fakeMgr) Close() {}
 
+func (m *fakeMgr) RunTransient(_ context.Context, name, _ string, argv []string) error {
+	if err := m.f.fail["RunTransient"]; err != nil {
+		return err
+	}
+	m.f.logf("RunTransient %d %s", m.uid, name)
+	m.f.transient = append(m.f.transient, transientCall{uid: m.uid, name: name, argv: slices.Clone(argv)})
+	return nil
+}
+
+// cgroupUnit кладёт в дерево cgroup пользователя юнит или slice по пути от user@<uid>.service (app.slice/app-x-1.scope).
+func (f *fake) cgroupUnit(uid uint32, rel string) {
+	f.cg[dropout.CgroupDir(uid)+"/"+rel] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+}
+
+// cgroupLogin - менеджер пользователя в дереве cgroup есть, юнитов пока нет.
+func (f *fake) cgroupLogin(uid uint32) {
+	f.cg[dropout.CgroupDir(uid)] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+}
+
+// cgroupStop убирает юнит или slice из дерева.
+func (f *fake) cgroupStop(uid uint32, rel string) { delete(f.cg, dropout.CgroupDir(uid)+"/"+rel) }
+
 func (m *fakeMgr) Environment(context.Context) ([]string, error) {
 	if err := m.f.fail["Environment"]; err != nil {
 		return nil, err
@@ -796,6 +847,7 @@ func (e *env) deps() Deps {
 		DropIns:   fakeDropIns{e.f},
 		EnvFiles:  fakeEnvFiles{e.f},
 		Desktops:  fakeDesktops{e.f},
+		Cgroup:    faultFS{FS: e.f.cg, fail: e.f.cgFail},
 		SlicePath: SlicePath,
 		Flags:     fakeFlags{e.f},
 		System:    fakeSystem{e.f},

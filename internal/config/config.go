@@ -37,7 +37,9 @@ type Group struct {
 	GID    uint32
 	Home   string
 	Apps   []string // id приложений (имя ярлыка без .desktop), привязанных к группе; нет привязок - nil
-	Line   int      // строка ключа группы в файле
+	// Prefixes - имена каталогов drop-in без .d, которые уводят в группу юниты новой схемы имён запускателя; нет - nil
+	Prefixes []string
+	Line     int // строка ключа группы в файле
 }
 
 // Config - проверенный конфиг; группы отсортированы по имени.
@@ -187,6 +189,7 @@ type parser struct {
 	errs   []error
 	groups []Group
 	refs   []appRef // привязки всех групп в порядке файла: для проверки одного id в двух группах пользователя
+	prefs  []appRef // префиксы всех групп в порядке файла: для проверки одного префикса в двух группах пользователя
 }
 
 // appRef - id из apps группы с местом в файле и пользователем группы (uid, а при неудачном поиске - логин).
@@ -246,7 +249,8 @@ func (p *parser) top(root *yaml.Node) {
 	for _, e := range p.entries(groups, "groups", "группа") {
 		p.group(e.key, e.val)
 	}
-	p.sharedApps()
+	p.shared(p.refs, "приложение %q уже привязано к группе %s того же пользователя (строка %d)")
+	p.shared(p.prefs, "префикс %q уже указан у группы %s того же пользователя (строка %d)")
 }
 
 func (p *parser) group(key, val *yaml.Node) {
@@ -259,7 +263,7 @@ func (p *parser) group(key, val *yaml.Node) {
 	}
 	var haveUser, haveExit bool
 	var userNode *yaml.Node
-	var apps []appPos
+	var apps, prefixes []appPos
 	for _, e := range p.entries(val, "группа "+g.Name, "поле") {
 		switch e.key.Value {
 		case "user":
@@ -274,6 +278,8 @@ func (p *parser) group(key, val *yaml.Node) {
 			g.Strict = p.boolean(e.key, e.val, g.Strict)
 		case "apps":
 			g.Apps, apps = p.apps(e.val)
+		case "prefixes":
+			g.Prefixes, prefixes = p.prefixes(e.val)
 		default:
 			p.errf(e.key, "неизвестное поле %s", e.key.Value)
 		}
@@ -296,6 +302,9 @@ func (p *parser) group(key, val *yaml.Node) {
 		}
 		for _, a := range apps {
 			p.refs = append(p.refs, appRef{group: g.Name, user: owner, id: a.id, line: a.line, col: a.col})
+		}
+		for _, a := range prefixes {
+			p.prefs = append(p.prefs, appRef{group: g.Name, user: owner, id: a.id, line: a.line, col: a.col})
 		}
 	}
 	p.groups = append(p.groups, g)
@@ -344,15 +353,52 @@ func (p *parser) apps(val *yaml.Node) ([]string, []appPos) {
 	return ids, pos
 }
 
-// sharedApps: один id у двух групп одного пользователя - ошибка на элементе второй группы; у разных пользователей допустимо.
-func (p *parser) sharedApps() {
+// prefixes - список префиксов: только строки, каждый проверяет appbind.ValidPrefix, повтор в группе - ошибка; ошибочные элементы не попадают в результат.
+func (p *parser) prefixes(val *yaml.Node) ([]string, []appPos) {
+	switch {
+	case val.Kind == yaml.AliasNode:
+		p.errf(val, "алиасы YAML не поддерживаются")
+		return nil, nil
+	case val.Kind != yaml.SequenceNode:
+		p.errf(val, "поле prefixes: ожидается список строк")
+		return nil, nil
+	}
+	var list []string
+	var pos []appPos
+	first := map[string]int{}
+	for _, item := range val.Content {
+		switch {
+		case item.Kind == yaml.AliasNode:
+			p.errf(item, "алиасы YAML не поддерживаются")
+			continue
+		case item.Kind != yaml.ScalarNode || item.Tag != "!!str":
+			p.errf(item, "поле prefixes: элемент должен быть строкой")
+			continue
+		}
+		if err := appbind.ValidPrefix(item.Value); err != nil {
+			p.errf(item, "поле prefixes: %v", err)
+			continue
+		}
+		if line, ok := first[item.Value]; ok {
+			p.errf(item, "повтор префикса %q (первый раз в строке %d)", item.Value, line)
+			continue
+		}
+		first[item.Value] = item.Line
+		list = append(list, item.Value)
+		pos = append(pos, appPos{item.Value, item.Line, item.Column})
+	}
+	return list, pos
+}
+
+// shared: один id (приложение или префикс) у двух групп одного пользователя - ошибка на элементе второй группы; у разных пользователей допустимо.
+func (p *parser) shared(refs []appRef, format string) {
 	type key struct{ user, id string }
 	seen := map[key]appRef{}
-	for _, r := range p.refs {
+	for _, r := range refs {
 		k := key{r.user, r.id}
 		if f, ok := seen[k]; ok {
 			p.errs = append(p.errs, &Error{Path: p.path, Line: r.line, Col: r.col,
-				Msg: fmt.Sprintf("приложение %q уже привязано к группе %s того же пользователя (строка %d)", r.id, f.group, f.line)})
+				Msg: fmt.Sprintf(format, r.id, f.group, f.line)})
 			continue
 		}
 		seen[k] = r

@@ -40,7 +40,7 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 	scan := false
 	groups := r.groupsOf(uid)
 	for _, g := range groups {
-		ga = append(ga, appbind.GroupApps{Name: g.cfg.Name, Apps: g.cfg.Apps})
+		ga = append(ga, appbind.GroupApps{Name: g.cfg.Name, Apps: g.cfg.Apps, Prefixes: g.cfg.Prefixes})
 		switch {
 		case g.failed || g.held:
 			prot[g.cfg.Name] = true
@@ -64,11 +64,12 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 	} else {
 		r.syncEnvFile(uid, gid, home, user, envHeldOf(groups))
 	}
-	plan := appbind.Compute(ga, idx)
+	plan := appbind.ComputeScanned(ga, idx, scanned)
 	for _, n := range slices.Compact(slices.Sorted(slices.Values(plan.Notes))) {
 		r.info("%s", n)
 	}
 	r.warnConflicts(user, plan)
+	r.warnRejected(user, plan)
 	if scanned {
 		r.warnApps(groups, plan, idx)
 	}
@@ -158,6 +159,7 @@ func (r *run) warnConflicts(user string, p appbind.Plan) {
 		groups string
 		apps   []string
 		dirs   int
+		prefix bool
 	}
 	by := map[string]*shared{}
 	for _, c := range p.Conflicts {
@@ -168,6 +170,7 @@ func (r *run) warnConflicts(user string, p appbind.Plan) {
 			by[key] = s
 		}
 		s.dirs++
+		s.prefix = s.prefix || c.Prefix
 		for _, a := range c.Apps {
 			if !slices.Contains(s.apps, a) {
 				s.apps = append(s.apps, a)
@@ -177,7 +180,18 @@ func (r *run) warnConflicts(user string, p appbind.Plan) {
 	for _, key := range slices.Sorted(maps.Keys(by)) {
 		s := by[key]
 		slices.Sort(s.apps)
+		if s.prefix {
+			r.warnf("пользователь %s: группы %s претендуют на один каталог drop-in через prefixes или apps (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs)
+			continue
+		}
 		r.warnf("пользователь %s: группы %s делят исполняемый файл (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs)
+	}
+}
+
+// warnRejected - префикс, в имени которого нет целым компонентом ни одного id набора группы, не пишется: каталог вроде app-gnome-.scope.d увёл бы в группу все приложения оболочки. Группа без apps префиксов не получает.
+func (r *run) warnRejected(user string, p appbind.Plan) {
+	for _, x := range p.Rejected {
+		r.warnf("пользователь %s: группа %s: префикс %q не содержит целым компонентом id из apps группы или соседа по исполняемому файлу: drop-in не записан", user, x.Group, x.Prefix)
 	}
 }
 
@@ -363,7 +377,7 @@ func (r *run) sweepRest(marksOK bool) {
 			var ga []appbind.GroupApps
 			for _, g := range r.groupsOf(uid) {
 				prot[g.cfg.Name] = true
-				ga = append(ga, appbind.GroupApps{Name: g.cfg.Name, Apps: g.cfg.Apps})
+				ga = append(ga, appbind.GroupApps{Name: g.cfg.Name, Apps: g.cfg.Apps, Prefixes: g.cfg.Prefixes})
 			}
 			want = appbind.Compute(ga, nil).Want
 		}

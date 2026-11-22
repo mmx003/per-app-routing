@@ -317,3 +317,79 @@ func TestAppsSameIDOfOneUserUnderOneUIDDifferentLoginsIsError(t *testing.T) {
 		t.Fatalf("ошибки %v: один uid - один пользователь", errs)
 	}
 }
+
+func prefsOf(t *testing.T, tail string) []string {
+	t.Helper()
+	cfg, errs := parse(t, appsHead+tail)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	return cfg.Groups[0].Prefixes
+}
+
+func TestPrefixesAbsentEmptyAndValid(t *testing.T) {
+	if got := prefsOf(t, ""); got != nil {
+		t.Fatalf("без поля prefixes = %v, want nil", got)
+	}
+	if got := prefsOf(t, "    prefixes: []\n"); len(got) != 0 {
+		t.Fatalf("prefixes: [] = %v", got)
+	}
+	got := prefsOf(t, "    prefixes: ['app-new-code-.scope', app-new-code-.service, 'app-new-code@.service', \"App-X-.scope\"]\n")
+	if strings.Join(got, ",") != "app-new-code-.scope,app-new-code-.service,app-new-code@.service,App-X-.scope" {
+		t.Fatalf("prefixes = %v", got)
+	}
+	cfg, errs := parse(t, appsHead+"    apps: [code]\n    prefixes: [app-new-code-.scope]\n")
+	if len(errs) != 0 || len(cfg.Groups[0].Apps) != 1 || len(cfg.Groups[0].Prefixes) != 1 {
+		t.Fatalf("apps и prefixes вместе: %+v, %v", cfg.Groups[0], errs)
+	}
+}
+
+func TestPrefixesInvalidReportedAtElementWithColumn(t *testing.T) {
+	for _, p := range []string{"''", "app-x", "app-x.scope", "app-x-.slice", "'app-x@.scope'", "-x-.scope", "'app x-.scope'", "app-я-.scope", "\"app-x-.scope\\n\"", "app-x-.scope.d", "app-x-1.scope"} {
+		_, errs := parse(t, appsHead+"    prefixes: ["+p+"]\n")
+		if len(errs) != 1 || !strings.HasPrefix(errs[0], "c.yaml:5:16:") || !strings.Contains(errs[0], "prefixes") {
+			t.Errorf("префикс %s: ошибки %q, want одна c.yaml:5:16 про prefixes", p, errs)
+		}
+	}
+}
+
+func TestPrefixesWrongShapes(t *testing.T) {
+	for name, tail := range map[string]string{
+		"строка":    "    prefixes: app-x-.scope\n",
+		"null":      "    prefixes:\n",
+		"словарь":   "    prefixes: {a: b}\n",
+		"число":     "    prefixes: [1]\n",
+		"bool":      "    prefixes: [true]\n",
+		"null-элем": "    prefixes: [~]\n",
+		"вложенный": "    prefixes: [[app-x-.scope]]\n",
+		"алиас":     "    prefixes: &a [x]\n    apps: *a\n",
+	} {
+		_, errs := parse(t, appsHead+tail)
+		if len(errs) == 0 {
+			t.Errorf("%s: принято", name)
+		}
+	}
+}
+
+func TestPrefixesDuplicateInGroupPointsAtSecond(t *testing.T) {
+	_, errs := parse(t, appsHead+"    prefixes: [app-a-.scope, app-b-.scope, app-a-.scope]\n")
+	if len(errs) != 1 || !strings.Contains(errs[0], "c.yaml:5:") || !strings.Contains(errs[0], "повтор префикса") {
+		t.Fatalf("ошибки %q", errs)
+	}
+}
+
+func TestPrefixesSameInTwoGroupsOfOneUserIsError(t *testing.T) {
+	errs := parseUsers(t, "groups:\n  a:\n    user: alice\n    exit: x\n    prefixes: [app-n-.scope]\n  b:\n    user: alice\n    exit: y\n    prefixes: [app-o-.scope, app-n-.scope]\n")
+	if len(errs) != 1 || !strings.Contains(errs[0], "c.yaml:9:") || !strings.Contains(errs[0], "префикс") || !strings.Contains(errs[0], "группы a") {
+		t.Fatalf("ошибки %q, want одна на строке 9 про префикс группы a", errs)
+	}
+}
+
+func TestPrefixesSameOfTwoUsersAndAppsVersusPrefixesAreAllowed(t *testing.T) {
+	if errs := parseUsers(t, "groups:\n  a:\n    user: alice\n    exit: x\n    prefixes: [app-n-.scope]\n  b:\n    user: bob\n    exit: y\n    prefixes: [app-n-.scope]\n"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if errs := parseUsers(t, "groups:\n  a:\n    user: alice\n    exit: x\n    apps: [n]\n  b:\n    user: alice\n    exit: y\n    prefixes: [app-n-.scope]\n"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+}

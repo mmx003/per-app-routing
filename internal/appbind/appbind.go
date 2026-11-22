@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"per-app-routing/internal/desktop"
@@ -63,6 +64,22 @@ func Escape(id string) string {
 	return b.String()
 }
 
+// Unescape обращает Escape для показа id: \xNN - байт; неразборчивое остаётся как есть.
+func Unescape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && s[i+1] == 'x' {
+			if v, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // Unit - каталог drop-in и секция файла в нём.
 type Unit struct{ Dir, Section string }
 
@@ -87,6 +104,61 @@ func Prefixes(id string) []Unit {
 		unit("app-gnome-" + e + "-.scope.d"),
 		unit("app-flatpak-" + e + "-.scope.d"),
 	}
+}
+
+// prefixRe - форма префикса из конфига: имя каталога drop-in без .d, <имя>-.scope, <имя>-.service или <имя>@.service; @ только перед .service, имя начинается с буквы или цифры.
+var prefixRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:_.\\-]*(?:-\.scope|-\.service|@\.service)$`)
+
+// ValidPrefix проверяет префикс группы из конфига: форма, символы имени юнита и длина имени каталога вместе с .d; регистр значим.
+func ValidPrefix(p string) error {
+	switch {
+	case p == "":
+		return errors.New("пустой префикс")
+	case !prefixRe.MatchString(p):
+		return fmt.Errorf("префикс %q: нужна форма <имя>-.scope, <имя>-.service или <имя>@.service, имя из букв, цифр и : _ . \\ -, первый символ буква или цифра", p)
+	case len(p)+len(".d") > maxDirName:
+		return fmt.Errorf("префикс %q: имя каталога вместе с .d длиннее %d байт", p[:24]+"...", maxDirName)
+	}
+	return nil
+}
+
+// UnitBase отделяет суффикс типа юнита: app-x-1.scope -> app-x-1, scope; другое имя - typ пустой.
+func UnitBase(name string) (base, typ string) {
+	for _, t := range []string{"scope", "service"} {
+		if b, ok := strings.CutSuffix(name, "."+t); ok {
+			return b, t
+		}
+	}
+	return name, ""
+}
+
+func isNameSep(c byte) bool { return c == '-' || c == '.' || c == '@' }
+
+// ComponentEnds - позиции конца вхождений экранированного id целым компонентом в base (имя без суффикса типа): слева начало имени или один из - . @, справа конец имени или такой же символ; code в app-vscode-1 не находится.
+func ComponentEnds(base, escaped string) []int {
+	if escaped == "" {
+		return nil
+	}
+	var out []int
+	for from := 0; from <= len(base)-len(escaped); {
+		i := strings.Index(base[from:], escaped)
+		if i < 0 {
+			break
+		}
+		i += from
+		end := i + len(escaped)
+		if (i == 0 || isNameSep(base[i-1])) && (end == len(base) || isNameSep(base[end])) {
+			out = append(out, end)
+		}
+		from = i + 1
+	}
+	return out
+}
+
+// HasComponent - имя юнита или префикса (с суффиксом типа или без) содержит id приложения целым компонентом.
+func HasComponent(name, id string) bool {
+	base, _ := UnitBase(name)
+	return len(ComponentEnds(base, Escape(id))) > 0
 }
 
 // SnapPrefix - каталог drop-in scope snap-приложения (накрывает и `<app>-...` того же snap, config.md «Известные ограничения»); ok=false - имя snap или приложения не подходит для имени юнита.
@@ -141,8 +213,9 @@ func GroupOf(data []byte) (string, bool) {
 
 // GroupApps - группа пользователя и её приложения из конфига.
 type GroupApps struct {
-	Name string
-	Apps []string
+	Name     string
+	Apps     []string
+	Prefixes []string // префиксы из конфига: имена каталогов drop-in без .d
 }
 
 // Dir - желаемый каталог drop-in: чья группа, какая секция, чей id (id приложения набора) и из какой записи apps он пришёл.
@@ -152,6 +225,7 @@ type Dir struct {
 	Group   string
 	ID      string
 	App     string
+	Prefix  bool // каталог пришёл из prefixes группы, а не из набора id
 }
 
 // Conflict - каталог, на который претендуют несколько групп одного пользователя.
@@ -159,6 +233,7 @@ type Conflict struct {
 	Dir    string
 	Groups []string
 	Apps   []string
+	Prefix bool // среди претендентов есть prefixes
 }
 
 // Plan - желаемый набор каталогов drop-in всех групп одного пользователя.
@@ -167,17 +242,27 @@ type Plan struct {
 	Conflicts []Conflict          // каталоги, не записанные ни одной группе
 	Members   map[string][]string // группа -> id набора (apps и соседи по исполняемому файлу)
 	Notes     []string            // что не вошло в набор и почему
+	Rejected  []Rejected          // префиксы без id набора группы: не записываются
 }
+
+// Rejected - префикс группы, который не содержит целым компонентом ни одного id набора группы.
+type Rejected struct{ Group, Prefix string }
 
 // Compute строит набор: для каждого id группы из apps - четыре каталога по id; для найденного в ix ярлыка - ещё его соседи по исполняемому файлу и каталог snap. ix может быть nil: тогда остаются каталоги по самим id. Каталог, нужный двум группам, в Want не входит.
 func Compute(groups []GroupApps, ix *desktop.Index) Plan {
+	return ComputeScanned(groups, ix, true)
+}
+
+// ComputeScanned - Compute, у которого признак scanned говорит, удался ли поиск ярлыков: при неудаче префикс группы проверяется только по id из apps, соседи по исполняемому файлу в расчёт не идут (сами каталоги соседей строятся как прежде).
+func ComputeScanned(groups []GroupApps, ix *desktop.Index, scanned bool) Plan {
 	groups = append([]GroupApps(nil), groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
 	p := Plan{Want: map[string]Dir{}, Members: map[string][]string{}}
 	claims := map[string][]Dir{}
 	for _, g := range groups {
-		members := map[string]bool{}
+		members, own := map[string]bool{}, map[string]bool{}
 		for _, app := range g.Apps {
+			own[app] = !Reserved(app)
 			ids := []string{app}
 			if ix != nil {
 				ids = append(ids, ix.Neighbors(app)...)
@@ -202,6 +287,24 @@ func Compute(groups []GroupApps, ix *desktop.Index) Plan {
 		}
 		sort.Strings(ids)
 		p.Members[g.Name] = ids
+		pool := ids
+		if !scanned {
+			pool = pool[:0:0]
+			for _, id := range ids {
+				if own[id] {
+					pool = append(pool, id)
+				}
+			}
+		}
+		for _, pre := range g.Prefixes {
+			id, ok := prefixID(pre, pool)
+			if !ok {
+				p.Rejected = append(p.Rejected, Rejected{Group: g.Name, Prefix: pre})
+				continue
+			}
+			dir := pre + ".d"
+			claims[dir] = append(claims[dir], Dir{Name: dir, Section: Section(dir), Group: g.Name, ID: id, App: id, Prefix: true})
+		}
 	}
 	names := make([]string, 0, len(claims))
 	for d := range claims {
@@ -212,7 +315,9 @@ func Compute(groups []GroupApps, ix *desktop.Index) Plan {
 		cs := claims[d]
 		owners := map[string]bool{}
 		var gs, apps []string
+		viaPrefix := false
 		for _, c := range cs {
+			viaPrefix = viaPrefix || c.Prefix
 			if !owners[c.Group] {
 				owners[c.Group] = true
 				gs = append(gs, c.Group)
@@ -220,12 +325,25 @@ func Compute(groups []GroupApps, ix *desktop.Index) Plan {
 			}
 		}
 		if len(gs) > 1 {
-			p.Conflicts = append(p.Conflicts, Conflict{Dir: d, Groups: gs, Apps: apps})
+			p.Conflicts = append(p.Conflicts, Conflict{Dir: d, Groups: gs, Apps: apps, Prefix: viaPrefix})
 			continue
 		}
 		p.Want[d] = cs[0]
 	}
 	return p
+}
+
+// prefixID - первый (по порядку ids) id набора, которого префикс содержит целым компонентом.
+func prefixID(prefix string, ids []string) (string, bool) {
+	if ValidPrefix(prefix) != nil {
+		return "", false
+	}
+	for _, id := range ids {
+		if HasComponent(prefix, id) {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // units - каталоги одного id: четыре по схемам имён и, если действующий ярлык id - ярлык snapd, каталог snap.

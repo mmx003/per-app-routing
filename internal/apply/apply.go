@@ -101,16 +101,21 @@ const (
 	journalNotice  = "<5>"
 )
 
-func (r *run) prefix(level string) string {
-	if r.d.Journal {
+func (d Deps) levelPrefix(level string) string {
+	if d.Journal {
 		return level
 	}
 	return ""
 }
 
-func (r *run) logf(format string, a ...any) {
-	_, _ = fmt.Fprintf(r.d.Stderr, r.prefix(journalWarning)+format+"\n", a...)
+func (r *run) prefix(level string) string { return r.d.levelPrefix(level) }
+
+// warn печатает строку уровня warning: в журнале systemd её пропускает LogLevelMax=notice сервиса сверки.
+func (d Deps) warn(format string, a ...any) {
+	_, _ = fmt.Fprintf(d.Stderr, d.levelPrefix(journalWarning)+format+"\n", a...)
 }
+
+func (r *run) logf(format string, a ...any) { r.d.warn(format, a...) }
 
 // info - сообщение для оператора у ручного apply; восстановление из хука и таймера его не печатает: оно повторялось бы каждый период.
 func (r *run) info(format string, a ...any) {
@@ -226,6 +231,7 @@ func (r *run) apply() int {
 			r.warnf("состояние: %v", err)
 		}
 	}
+	r.reportDropouts()
 	r.hooks(cur)
 	return r.code
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/desktop"
+	"per-app-routing/internal/dropout"
 	"per-app-routing/internal/hooks"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
@@ -74,6 +76,8 @@ type Manager interface {
 	Start(ctx context.Context, unit string) error
 	Stop(ctx context.Context, unit string) error
 	Enqueue(ctx context.Context, unit string) error
+	// RunTransient запускает транзиентную службу Type=oneshot с командой argv (argv[0] - абсолютный путь), аргументы передаются как есть, и ждёт её завершения.
+	RunTransient(ctx context.Context, name, description string, argv []string) error
 	Environment(ctx context.Context) ([]string, error)
 	// StartTime - когда менеджер стартовал: environment.d он читает при старте и при daemon-reload.
 	StartTime(ctx context.Context) (time.Time, error)
@@ -139,6 +143,7 @@ type Deps struct {
 	DropIns   DropInFiles
 	EnvFiles  EnvFiles
 	Desktops  Desktops
+	Cgroup    fs.FS // корень иерархии cgroup v2: поиск выпавших читает из него дерево пользователя
 	SlicePath func(g config.Group) string
 	Flags     Flags
 	System    SystemManager
@@ -170,7 +175,7 @@ func DefaultPaths() Paths {
 
 // SlicePath - путь slice группы в иерархии cgroup v2 пользовательского менеджера.
 func SlicePath(g config.Group) string {
-	return fmt.Sprintf("user.slice/user-%d.slice/user@%d.service/%s", g.UID, g.UID, userunit.UnitName(g.Name))
+	return dropout.CgroupDir(g.UID) + "/" + userunit.UnitName(g.Name)
 }
 
 // Live - зависимости настоящей системы без выходов: их подставляет вызывающий.
@@ -189,6 +194,7 @@ func Live(exits Exits) Deps {
 		DropIns:   liveDropIns{},
 		EnvFiles:  liveEnvFiles{},
 		Desktops:  liveDesktops{},
+		Cgroup:    os.DirFS("/sys/fs/cgroup"),
 		SlicePath: SlicePath,
 		Flags:     userunit.LiveFlags(),
 		System:    liveSystem{},

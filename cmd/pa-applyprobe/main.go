@@ -66,6 +66,9 @@ func (noManager) Disable(context.Context, string) error { return nil }
 func (noManager) Start(context.Context, string) error   { return nil }
 func (noManager) Stop(context.Context, string) error    { return nil }
 func (noManager) Enqueue(context.Context, string) error { return nil }
+func (noManager) RunTransient(context.Context, string, string, []string) error {
+	return nil
+}
 func (noManager) Environment(context.Context) ([]string, error) {
 	return nil, nil
 }

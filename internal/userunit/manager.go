@@ -220,6 +220,28 @@ func (m *Client) Enqueue(ctx context.Context, unit string) error {
 	return err
 }
 
+// escapeExec - аргументы ExecStart без раскрытия переменных: менеджер подставляет $VAR и ${VAR} в argv при запуске, $$ даёт литеральный $; спецификаторы % в транзиентном юните через D-Bus не раскрываются.
+func escapeExec(argv []string) []string {
+	out := make([]string, len(argv))
+	for i, a := range argv {
+		out[i] = strings.ReplaceAll(a, "$", "$$")
+	}
+	return out
+}
+
+// RunTransient запускает транзиентную службу Type=oneshot с командой argv (argv[0] - абсолютный путь) и ждёт её завершения не дольше callLimit; не done - ошибка. Служба убирается менеджером сразу после завершения, в том числе неудачного.
+func (m *Client) RunTransient(ctx context.Context, name, description string, argv []string) error {
+	props := []sd.Property{
+		sd.PropType("oneshot"),
+		sd.PropDescription(description),
+		sd.PropExecStart(escapeExec(argv), false),
+		{Name: "CollectMode", Value: godbus.MakeVariant("inactive-or-failed")},
+	}
+	return m.job(ctx, "служба", name, func(ctx context.Context, name, mode string, ch chan<- string) (int, error) {
+		return m.c.StartTransientUnitContext(ctx, name, mode, props, ch)
+	})
+}
+
 // DialSystem подключается к системному менеджеру systemd (закрытый сокет /run/systemd/private, от root); вызовы те же, что у менеджера пользователя.
 func DialSystem(ctx context.Context) (*Client, error) {
 	type res struct {
