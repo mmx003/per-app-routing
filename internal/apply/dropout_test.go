@@ -446,8 +446,16 @@ func TestDropoutNotifyBlockExhaustedSkipsNextUser(t *testing.T) {
 	e := hangingUsersEnv(t, 300*time.Millisecond, 50*time.Millisecond)
 	mustRestore(t, e, nil, 0)
 	out := e.stderr.String()
-	if !strings.Contains(out, "уведомление пользователю bob не отправлено: срок блока уведомлений") || strings.Contains(out, "bob не отправлено: менеджер") {
+	if !strings.Contains(out, "уведомление пользователю bob не отправлено: срок блока уведомлений 50ms исчерпан") || strings.Contains(out, "bob не отправлено: менеджер") {
 		t.Fatalf("stderr %q", out)
+	}
+	// Строка, по которой оператор ищет причину в журнале, названа в config.md тем же текстом, значения подставлены местами «<логин>» и «<срок>».
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "03-architecture", "design", "config.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "уведомление пользователю <логин> не отправлено: срок блока уведомлений <срок> исчерпан"; !strings.Contains(string(doc), want) {
+		t.Fatalf("config.md не называет строку журнала %q", want)
 	}
 	if countLines(out, "запущено вне группы") != 2 {
 		t.Fatalf("выпавшие названы не оба: %q", out)
