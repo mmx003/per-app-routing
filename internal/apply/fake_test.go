@@ -103,6 +103,7 @@ type fake struct {
 	ruleAddErr error
 	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
 	dialErr    map[uint32]error
+	dialHangs  map[uint32]bool // Dial молчит до конца срока контекста, если у контекста есть срок
 	noV6       bool
 	stateDir   string
 	onRuleAdd  func()
@@ -110,30 +111,31 @@ type fake struct {
 
 func newFake() *fake {
 	f := &fake{
-		routes:   map[int][]netlink.Route{},
-		links:    map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
-		fail:     map[string]error{},
-		dialErr:  map[uint32]error{},
-		cg:       fstest.MapFS{},
-		cgFail:   map[string]error{},
-		exits:    map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
-		running:  map[uint32]bool{1000: true, 1001: true},
-		status:   map[string]userunit.Status{},
-		units:    map[string]bool{},
-		foreign:  map[string]bool{},
-		ids:      map[string]uint64{},
-		nextID:   100,
-		marks:    map[string]nftmark.LoadedRule{},
-		flags:    map[string]bool{},
-		dials:    map[uint32]int{},
-		dropins:  map[string][]byte{},
-		envFiles: map[uint32][]byte{},
-		listed:   map[uint32]int{},
-		dropErr:  map[string]error{},
-		envs:     map[uint32][]string{},
-		mgrStart: map[uint32]time.Time{},
-		envMod:   map[uint32]time.Time{},
-		live:     map[uint32][]userunit.UnitSlice{},
+		routes:    map[int][]netlink.Route{},
+		links:     map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
+		fail:      map[string]error{},
+		dialErr:   map[uint32]error{},
+		dialHangs: map[uint32]bool{},
+		cg:        fstest.MapFS{},
+		cgFail:    map[string]error{},
+		exits:     map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
+		running:   map[uint32]bool{1000: true, 1001: true},
+		status:    map[string]userunit.Status{},
+		units:     map[string]bool{},
+		foreign:   map[string]bool{},
+		ids:       map[string]uint64{},
+		nextID:    100,
+		marks:     map[string]nftmark.LoadedRule{},
+		flags:     map[string]bool{},
+		dials:     map[uint32]int{},
+		dropins:   map[string][]byte{},
+		envFiles:  map[uint32][]byte{},
+		listed:    map[uint32]int{},
+		dropErr:   map[string]error{},
+		envs:      map[uint32][]string{},
+		mgrStart:  map[uint32]time.Time{},
+		envMod:    map[uint32]time.Time{},
+		live:      map[uint32][]userunit.UnitSlice{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
 			"bob":   {UID: 1001, GID: 1001, Home: "/home/bob"},
@@ -461,8 +463,14 @@ func (l fakeFlags) Close(uid uint32) error {
 	return nil
 }
 
-func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
+func (f *fake) Dial(ctx context.Context, uid uint32) (Manager, error) {
 	f.dials[uid]++
+	if _, limited := ctx.Deadline(); limited && f.dialHangs[uid] {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := f.dialErr[uid]; err != nil {
 		return nil, err
 	}

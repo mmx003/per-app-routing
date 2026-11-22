@@ -15,14 +15,16 @@ import (
 	"per-app-routing/internal/state"
 )
 
-// Потолки сообщений о выпавших (цель dropout-search): строки журнала за проход и уведомления за проход - каждый вместе с «и ещё N» - и срок всех уведомлений прохода: сбой службы уведомлений не должен задерживать сверку сети.
+// Потолки сообщений о выпавших (цель dropout-search): строки журнала за проход и уведомления за проход - каждый вместе с «и ещё N».
 const (
 	maxDropLines = 20
 	maxNotify    = 3
-	notifyLimit  = 10 * time.Second
 	busctlPath   = "/usr/bin/busctl"
 	noPrefixNote = "префикс не выводится, сообщите о схеме"
 )
+
+// notifyLimit - срок уведомлений одного пользователя: молчащий менеджер одного не отнимает срок у следующего; переменная - ради теста.
+var notifyLimit = 10 * time.Second
 
 // dropFinding - выпавший юнит с пользователем его группы.
 type dropFinding struct {
@@ -214,14 +216,12 @@ func notifyArgv(n notification) []string {
 		"susssasa{sv}i", "per-app-routing", "0", "", n.title, n.body, "0", "0", "-1"}
 }
 
-// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя, не больше maxNotify за проход; сбой - строка журнала с причиной, юнит остаётся названным.
+// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя, не больше maxNotify за проход; срок notifyLimit у каждого пользователя свой; сбой - строка журнала с причиной, юнит остаётся названным.
 func (d Deps) notifyDropouts(ctx context.Context, shown []dropFinding) {
 	list := notificationsFor(shown)
 	if len(list) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, notifyLimit)
-	defer cancel()
 	for start := 0; start < len(list); {
 		end := start
 		for end < len(list) && list[end].uid == list[start].uid {
@@ -232,8 +232,10 @@ func (d Deps) notifyDropouts(ctx context.Context, shown []dropFinding) {
 	}
 }
 
-// notifyUser - уведомления одного пользователя; first - номер первого в проходе, чтобы имена служб не повторялись.
+// notifyUser - уведомления одного пользователя в пределах notifyLimit; first - номер первого в проходе, чтобы имена служб не повторялись.
 func (d Deps) notifyUser(ctx context.Context, list []notification, first int) {
+	ctx, cancel := context.WithTimeout(ctx, notifyLimit)
+	defer cancel()
 	user, uid := list[0].user, list[0].uid
 	m, err := d.Managers.Dial(ctx, uid)
 	if err != nil {

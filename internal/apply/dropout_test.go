@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"per-app-routing/internal/dropout"
 )
@@ -379,6 +380,31 @@ func TestDropoutNotificationCeilingIsPerPassAcrossUsers(t *testing.T) {
 				t.Fatalf("строк журнала %d, want %d", n, tc.alice+tc.bob)
 			}
 		})
+	}
+}
+
+// Срок уведомлений - у каждого пользователя свой: молчащий менеджер первого не съедает срок второго.
+func TestDropoutNotifyLimitIsPerUser(t *testing.T) {
+	cfg := "groups:\n  a:\n    user: alice\n    exit: Office\n    apps: [code]\n  b:\n    user: bob\n    exit: Office\n    apps: [code]\n"
+	old := notifyLimit
+	notifyLimit = 20 * time.Millisecond
+	t.Cleanup(func() { notifyLimit = old })
+	e := newEnv(t, cfg)
+	mustCode(t, e, 0)
+	e.f.cgroupUnit(1000, dropUnit)
+	e.f.cgroupUnit(1001, dropUnit)
+	e.f.dialHangs[1000] = true
+	mustRestore(t, e, nil, 0)
+	if len(e.f.transient) != 1 || e.f.transient[0].uid != 1001 {
+		t.Fatalf("уведомление второго пользователя не ушло: %v; %q", e.f.transient, e.stderr.String())
+	}
+	if !strings.Contains(e.stderr.String(), "уведомление пользователю alice не отправлено") || strings.Contains(e.stderr.String(), "уведомление пользователю bob не отправлено") {
+		t.Fatalf("stderr %q", e.stderr.String())
+	}
+	e.f.dialHangs = map[uint32]bool{}
+	mustRestore(t, e, nil, 0)
+	if e.stderr.Len() != 0 || len(e.f.transient) != 1 {
+		t.Fatalf("юниты после сбоя уведомления названы снова: %q", e.stderr.String())
 	}
 }
 
