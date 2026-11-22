@@ -31,6 +31,8 @@ relates_to: BR-001, BR-004, ADR-0001
 | Формат | `gofmt -l .` | пусто |
 | Линтер | `go tool golangci-lint run` | 0 issues |
 | Тесты задетых пакетов, с покрытием | `PA_REQUIRE_NETNS=1 go test -race -count=1 -cover ./internal/grouprun ./internal/appbind ./internal/apply ./cmd/pa` | все пакеты ok; `internal/grouprun` 92.8%, `internal/appbind` 97.9%, `internal/apply` 89.6%, `cmd/pa` 72.9% операторов; не покрыты тестами обёртка живой системы `grouprun.Live` и вызовы живой шины `userunit` (`Watch`, `ControlGroup`, `LoadInfo`) - их исполняет сквозной прогон ниже |
+| Полный набор тестов на HEAD ветки (Go-код тот же, что в 33e7318) | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` | все пакеты ok (главный поток после сдачи трека) |
+| Аудит зависимостей на HEAD | `go tool govulncheck ./...` | No vulnerabilities found |
 | Зависимости | `go tool govulncheck ./...` | No vulnerabilities found |
 
 CI не гонялся: push запрещён.
