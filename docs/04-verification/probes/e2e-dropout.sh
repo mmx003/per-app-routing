@@ -10,7 +10,7 @@ PU="sudo runuser -u pauser -- env XDG_RUNTIME_DIR=/run/user/$GUID DBUS_SESSION_B
 N=0
 JRN="sudo journalctl -u per-app-routing-restore.service --no-pager"
 DROP=/home/pauser/.config/systemd/user
-# cfg <хвост группы>: printf %b раскрывает \n, поэтому обратная косая в тексте пишется удвоенной
+# cfg <хвост группы>: текст идёт в printf '%b' внутри одинарных кавычек (своих кавычек в тексте быть не может), %b раскрывает \n, поэтому обратная косая пишется удвоенной
 cfg() { S "printf 'groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n%b' '$1' | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml"; }
 applyc() { S 'sudo /usr/local/bin/pa apply >/tmp/apply.out 2>&1; echo $? >/tmp/apply.code'; echo "  apply: код $(S 'cat /tmp/apply.code'); $(S 'tail -n 4 /tmp/apply.out | tr "\n" "|"')" >&2; S 'cat /tmp/apply.code'; }
 slice_state() { S "$PU systemctl --user is-active vpn.slice 2>&1 | head -1"; }
@@ -29,9 +29,8 @@ within() { awk -v a="$1" -v b="$2" -v l="$3" 'BEGIN{ if (a=="" || b=="") print "
 elapsed() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.1f", b-a}'; }
 US=$(printf '\037')
 # notified <заголовок> <тело>: сколько вызовов Notify подставная служба приняла с таким заголовком и телом
-notified() { S "grep -cF \"per-app-routing$US$1$US$2\" /tmp/pa-notify.log"; }
+notified() { S "n=\$(grep -cF \"per-app-routing$US$1$US$2\" /tmp/pa-notify.log 2>/dev/null); echo \${n:-0}"; }
 nlines() { S 'cat /tmp/pa-notify.log 2>/dev/null | wc -l'; }
-
 echo "== стенд: $(date -u +%FT%TZ)"
 echo "== сборка бинарника: $(go version -m "$PA" | grep -E 'vcs\.(revision|modified)' | tr -s '\t ' ' ' | tr '\n' ';')"
 echo "== 0. откат стенда на $SNAP, установка, подставная служба уведомлений"
@@ -108,7 +107,7 @@ ok "повторный apply назвал снова" "$(S "grep -cF 'юнит $
 ok "уведомлений от apply нет" "$(nlines)" "$NL"
 
 echo "== 6. префикс из строки журнала в prefixes: apply пишет drop-in, новые запуски идут в группу, оракул отвечает только адресом выхода"
-cfg "    apps: [$APP, $ID2]\n    prefixes: ['app-newl-$APP-.scope', 'app-newl-$ESC2B-.scope']\n"
+cfg "    apps: [$APP, $ID2]\n    prefixes: [app-newl-$APP-.scope, app-newl-$ESC2B-.scope]\n"
 ok "код apply" "$(applyc | tail -1)" 0
 ok "apply больше не называет юниты этих схем" "$(S "grep -cE 'юнит app-newl-($APP|my.x2dapp)-1.scope;' /tmp/apply.out")" 0
 ok "каталог префикса записан: Slice=vpn.slice и секция Scope" "$(S "sudo grep -c -x -e '\[Scope\]' -e 'Slice=vpn.slice' $DROP/app-newl-$APP-.scope.d/90-per-app-routing.conf")" 2

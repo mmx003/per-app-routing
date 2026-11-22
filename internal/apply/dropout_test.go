@@ -382,6 +382,23 @@ func TestDropoutNotificationCeilingIsPerPassAcrossUsers(t *testing.T) {
 	}
 }
 
+// Без «--» busctl принимает срок «-1» за опцию (стенд: invalid option -- '1').
+func TestNotifyArgvEndsOptionsBeforeCommand(t *testing.T) {
+	argv := notifyArgv(notification{title: "заголовок", body: "тело"})
+	end := slices.Index(argv, "--")
+	if argv[0] != busctlPath || end < 0 || argv[end+1] != "call" {
+		t.Fatalf("argv %q: «--» должен стоять сразу перед call", argv)
+	}
+	for _, a := range argv[end+1:] {
+		if a != "-1" && strings.HasPrefix(a, "-") {
+			t.Fatalf("после «--» аргумент %q", a)
+		}
+	}
+	if argv[len(argv)-1] != "-1" || !slices.Contains(argv, "заголовок") || !slices.Contains(argv, "тело") {
+		t.Fatalf("argv %q", argv)
+	}
+}
+
 func TestDropoutJournalPrefixIsWarning(t *testing.T) {
 	e := dropEnv(t)
 	e.tweak = func(d *Deps) { d.Journal = true }

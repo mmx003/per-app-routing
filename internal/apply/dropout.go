@@ -208,9 +208,9 @@ func notificationsFor(items []dropFinding) []notification {
 	return out
 }
 
-// notifyArgv - команда транзиентной службы: вызов Notify службы уведомлений рабочего стола шиной сеанса пользователя (busctl входит в systemd). Сигнатура susssasa{sv}i: приложение, replaces_id, значок, заголовок, текст, действия (0), подсказки (0), срок (-1 - по умолчанию).
+// notifyArgv - команда транзиентной службы: вызов Notify службы уведомлений рабочего стола шиной сеанса пользователя (busctl входит в systemd); "--" обязателен, иначе busctl принимает срок "-1" за опцию. Сигнатура susssasa{sv}i: приложение, replaces_id, значок, заголовок, текст, действия (0), подсказки (0), срок (-1 - по умолчанию).
 func notifyArgv(n notification) []string {
-	return []string{busctlPath, "--user", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+	return []string{busctlPath, "--user", "--", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
 		"susssasa{sv}i", "per-app-routing", "0", "", n.title, n.body, "0", "0", "-1"}
 }
 
