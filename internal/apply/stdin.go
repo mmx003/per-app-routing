@@ -82,6 +82,9 @@ func (r *run) fromStdin(in io.Reader, expect string) int {
 	return r.applyConfig(cfg)
 }
 
+// chmodDir - шов теста: отказ chmod созданного каталога иначе не воспроизвести.
+var chmodDir = os.Chmod
+
 // writeConfig пишет файл атомарно 0644; каталог создаётся 0755 явным chmod: под sudo umask пользователя иначе сузил бы его, и интерфейс не прочёл бы конфиг.
 func (r *run) writeConfig(data []byte) int {
 	dir := filepath.Dir(r.p.Config)
@@ -90,7 +93,7 @@ func (r *run) writeConfig(data []byte) int {
 			r.logf("каталог конфига: %v", err)
 			return CodePartial
 		}
-		if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- см. выше
+		if err := chmodDir(dir, 0o755); err != nil { // #nosec G302 -- см. выше
 			r.logf("каталог конфига: %v", err)
 			return CodePartial
 		}

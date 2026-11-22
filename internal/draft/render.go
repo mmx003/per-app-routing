@@ -129,6 +129,9 @@ func lineComment(l string) string {
 
 func isComment(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "#") }
 
+// leadingSpaces - число ведущих пробелов и табуляций строки.
+func leadingSpaces(l string) int { return len(l) - len(strings.TrimLeft(l, " \t")) }
+
 func blankOrComment(l string) bool {
 	t := strings.TrimSpace(l)
 	return t == "" || strings.HasPrefix(t, "#")
@@ -148,11 +151,12 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 	}
 	type entry struct {
 		name                    string
+		col                     int // отступ ключа группы
 		head, start, body, tail int // [head, start) - комментарии вплотную над ключом, [start, body) - сама группа, [body, tail) - пустые и прочие комментарии перед следующей
 	}
 	var es []entry
 	for i := 0; i+1 < len(gv.Content); i += 2 {
-		es = append(es, entry{name: gv.Content[i].Value, start: gv.Content[i].Line - 1})
+		es = append(es, entry{name: gv.Content[i].Value, col: gv.Content[i].Column - 1, start: gv.Content[i].Line - 1})
 	}
 	blockEnd := len(lines)
 	if n := nextTopLine(doc, gk); n > 0 && n-1 < blockEnd {
@@ -169,13 +173,13 @@ func (d *Draft) splice(lines []string, doc *yaml.Node, gk, gv *yaml.Node, added 
 		}
 	}
 	for i := range es {
-		// комментарии строка в строку над ключом принадлежат группе и уходят с ней
+		// комментарии вплотную над ключом уходят с группой, кроме глубже ключа: это закомментированное поле предыдущей
 		floor := gk.Line
 		if i > 0 {
 			floor = es[i-1].body
 		}
 		es[i].head = es[i].start
-		for es[i].head > floor && isComment(lines[es[i].head-1]) {
+		for es[i].head > floor && isComment(lines[es[i].head-1]) && leadingSpaces(lines[es[i].head-1]) <= es[i].col {
 			es[i].head--
 		}
 	}

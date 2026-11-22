@@ -386,6 +386,24 @@ func TestRenderDeletedGroupTakesItsCommentAndKeepsCommentOfTheNextOne(t *testing
 	}
 }
 
+func TestRenderDeletedGroupKeepsIndentedFieldCommentOfThePreviousGroup(t *testing.T) {
+	// закомментированное поле в конце чужой группы вплотную над ключом своей удаляемой: оно принадлежит чужой
+	const file = "groups:\n  bob2:\n    user: bob\n    exit: y\n    # apps: [old]  - временно снято\n  vpn:\n    user: alice\n    exit: x\n"
+	d := open(t, file)
+	d.Delete("vpn")
+	if got, want := render(t, d), "groups:\n  bob2:\n    user: bob\n    exit: y\n    # apps: [old]  - временно снято\n"; got != want {
+		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
+	}
+	// то же при правке своей группы и при удалении первой в файле группы
+	d = open(t, file)
+	g, _ := d.Get("vpn")
+	g.Exit = "z"
+	d.Put(g)
+	if got := render(t, d); !strings.Contains(got, "    # apps: [old]  - временно снято\n  vpn:\n") {
+		t.Fatalf("при правке:\n%s", got)
+	}
+}
+
 func TestRenderEditedGroupKeepsItsCommentAndTrailingCommentOfEmptyGroupsSurvives(t *testing.T) {
 	d := open(t, "groups:\n  # моя группа\n  vpn:\n    user: alice\n    exit: x\n")
 	g, _ := d.Get("vpn")

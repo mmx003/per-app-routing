@@ -271,6 +271,23 @@ func TestFromStdinConfigWriteFailureIsCode1KeepsFileAndSkipsApply(t *testing.T) 
 	}
 }
 
+func TestFromStdinChmodOfNewConfigDirFailureIsCode1AndSkipsApply(t *testing.T) {
+	e := newEnv(t, oneGroup)
+	e.paths.Config = filepath.Join(t.TempDir(), "per-app-routing", "config.yaml")
+	prev := chmodDir
+	chmodDir = func(string, os.FileMode) error { return syscall.EPERM }
+	defer func() { chmodDir = prev }()
+	if code := e.fromStdin(strings.NewReader(newGroup), config.NoFile); code != CodePartial {
+		t.Fatalf("код %d, want 1", code)
+	}
+	if !strings.Contains(e.stderr.String(), "каталог конфига") || len(e.f.log) != 0 {
+		t.Fatalf("stderr %q вызовы %v", e.stderr.String(), e.f.log)
+	}
+	if _, err := os.Stat(e.paths.Config); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("файл появился: %v", err)
+	}
+}
+
 func TestFromStdinAppliesWithSameCodesAsRunOnSameConfig(t *testing.T) {
 	a := newEnv(t, newGroup)
 	want := a.run()
