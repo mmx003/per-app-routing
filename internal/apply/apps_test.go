@@ -62,8 +62,14 @@ func TestAppsWrittenAfterSliceUnitAndBeforeSingleReload(t *testing.T) {
 	if unit >= drop || drop >= reload {
 		t.Fatalf("порядок: юнит %d, drop-in %d, перечитывание %d: %v", unit, drop, reload, f.log)
 	}
-	if n := f.count("Reload 1000"); n != 1 {
-		t.Fatalf("перечитываний %d, want 1", n)
+	n := 0
+	for _, l := range f.log[:at(t, f.idx("Enable vpn.slice"), "Enable")] {
+		if l == "Reload 1000" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("перечитываний до включения юнита %d, want 1: %v", n, f.log)
 	}
 }
 
@@ -593,6 +599,18 @@ func TestAppsSweepRestManagerErrorWarnsAndKeepsCode1(t *testing.T) {
 	e := newEnv(t, boundCfg("[discord]"))
 	mustCode(t, e, 0)
 	e.f.dialErr[1000] = errors.New("сокет")
+	e.setConfig("groups: {}\n")
+	mustCode(t, e, CodePartial)
+	if !strings.Contains(e.stderr.String(), "юниты не перечитаны") || len(e.f.dropins) != 0 {
+		t.Fatalf("stderr %q, файлов %d", e.stderr.String(), len(e.f.dropins))
+	}
+}
+
+func TestAppsSweepRestManagerErrorAloneGivesCode1(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.f.dialErr[1000] = errors.New("сокет")
+	e.f.foreign[uk(1000, "vpn")] = true
 	e.setConfig("groups: {}\n")
 	mustCode(t, e, CodePartial)
 	if !strings.Contains(e.stderr.String(), "юниты не перечитаны") || len(e.f.dropins) != 0 {

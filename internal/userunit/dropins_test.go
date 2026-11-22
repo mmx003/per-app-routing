@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"per-app-routing/internal/appbind"
 )
 
@@ -237,7 +239,7 @@ func TestListDropIns(t *testing.T) {
 	}
 }
 
-func TestListDropInsReportsForeignOwnedDir(t *testing.T) {
+func TestListDropInsRefusesForeignHome(t *testing.T) {
 	home := t.TempDir()
 	uid, gid := ids()
 	if _, err := WriteDropIn(home, uid, gid, "app-a-.scope.d", appbind.Content("vpn", "Scope")); err != nil {
@@ -246,6 +248,49 @@ func TestListDropInsReportsForeignOwnedDir(t *testing.T) {
 	got, err := ListDropIns(home, uid+1)
 	if err == nil {
 		t.Fatalf("чужой дом принят: %+v", got)
+	}
+}
+
+// Чужого владельца без root не создать: ожидаемый владелец подменяется на uid+1.
+func openUnitBase(t *testing.T) int {
+	t.Helper()
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, testDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(base, unix.O_DIRECTORY|unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	return fd
+}
+
+func TestOpenDropInDirRefusesForeignOwner(t *testing.T) {
+	unitfd := openUnitBase(t)
+	uid, gid := ids()
+	fd, err := openDropInDir(unitfd, testDir, uid, gid, false)
+	if err != nil {
+		t.Fatalf("свой каталог: %v", err)
+	}
+	_ = unix.Close(fd)
+	if fd, err := openDropInDir(unitfd, testDir, uid+1, gid, false); !errors.Is(err, ErrForeignDir) {
+		if err == nil {
+			_ = unix.Close(fd)
+		}
+		t.Fatalf("err = %v, want ErrForeignDir", err)
+	}
+}
+
+func TestListOneReportsForeignOwnedDir(t *testing.T) {
+	unitfd := openUnitBase(t)
+	uid, _ := ids()
+	if d, ok := listOne(unitfd, testDir, uid); ok {
+		t.Fatalf("свой пустой каталог в перечне: %+v", d)
+	}
+	d, ok := listOne(unitfd, testDir, uid+1)
+	if !ok || !errors.Is(d.Err, ErrForeignDir) {
+		t.Fatalf("listOne = %+v, %v, want запись с ErrForeignDir", d, ok)
 	}
 }
 

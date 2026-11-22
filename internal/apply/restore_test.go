@@ -85,6 +85,9 @@ func TestApplyInstallsHooksForEveryGroupOwner(t *testing.T) {
 	if f.idx("ReloadSystem") > f.idx("SysEnable "+hooks.TimerName) || f.last("ReloadSystem") < f.idx("SysEnable "+hooks.TimerName) || f.last("ReloadSystem") > f.idx("SysStart "+hooks.TimerName) {
 		t.Fatalf("юниты не перечитаны до и после включения таймера: %v", f.log)
 	}
+	if n := f.count("ReloadSystem"); n != 2 {
+		t.Fatalf("системный менеджер перечитан %d раз, want 2 (до включения таймера и вместе с ним): %v", n, f.log)
+	}
 	mustCode(t, e, 0)
 	if len(f.log) != 0 {
 		t.Fatalf("повторный apply тронул хуки: %v", f.log)

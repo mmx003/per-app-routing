@@ -161,11 +161,6 @@ func (r *run) installHooks(uids []uint32, exe string) {
 			return
 		}
 		r.changed("таймер %s включён", hooks.TimerName)
-		// EnableUnitFiles не перечитывает юниты: без этого следующий apply перечитает их впустую
-		if err := sm.Reload(r.ctx); err != nil {
-			r.warnf("системный менеджер: перечитывание: %v", err)
-			return
-		}
 	}
 	if !s.Active {
 		if err := sm.Start(r.ctx, hooks.TimerName); err != nil {

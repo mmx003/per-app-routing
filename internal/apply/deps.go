@@ -68,6 +68,7 @@ type NFT interface {
 type Manager interface {
 	Reload(ctx context.Context) error
 	Status(ctx context.Context, unit string) (userunit.Status, error)
+	// Enable включает юнит и перечитывает менеджер, как systemctl enable: вызывающие после него не перечитывают.
 	Enable(ctx context.Context, unit string) error
 	Disable(ctx context.Context, unit string) error
 	Start(ctx context.Context, unit string) error

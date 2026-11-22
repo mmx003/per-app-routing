@@ -566,7 +566,7 @@ func (m *fakeMgr) Enqueue(_ context.Context, unit string) error {
 	return nil
 }
 
-func (m *fakeMgr) Enable(_ context.Context, unit string) error {
+func (m *fakeMgr) Enable(ctx context.Context, unit string) error {
 	if err := m.f.fail["Enable"]; err != nil {
 		return err
 	}
@@ -574,7 +574,7 @@ func (m *fakeMgr) Enable(_ context.Context, unit string) error {
 	s := m.f.status[m.key(unit)]
 	s.Enabled = true
 	m.f.status[m.key(unit)] = s
-	return nil
+	return m.Reload(ctx)
 }
 
 // Disable отвечает, как systemd 255: юнит без файла - ошибка "does not exist".

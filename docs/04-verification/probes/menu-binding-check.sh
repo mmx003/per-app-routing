@@ -42,8 +42,6 @@ ip netns add patest; ip netns add paout
 ip link add wlp netns patest type veth peer name wlp-peer netns paout
 ip link add vpn netns patest type veth peer name vpn-peer netns paout
 for n in patest paout; do ip -n $n link set lo up; done
-T() { nsenter --net=/run/netns/patest "$@"; }
-O() { nsenter --net=/run/netns/paout "$@"; }
 T ip addr add 10.1.0.2/24 dev wlp; T ip addr add 10.2.0.2/24 dev vpn
 T ip -6 addr add fd01::2/64 dev wlp nodad; T ip -6 addr add fd02::2/64 dev vpn nodad
 O ip addr add 10.1.0.1/24 dev wlp-peer; O ip addr add 10.2.0.1/24 dev vpn-peer

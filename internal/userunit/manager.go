@@ -156,15 +156,21 @@ func (m *Client) Status(ctx context.Context, unit string) (Status, error) {
 	return statusFrom(props), nil
 }
 
-// Enable включает юнит: симлинк в default.target.wants создаёт сам менеджер от пользователя.
+// Enable включает юнит, как systemctl enable: симлинк в default.target.wants создаёт сам менеджер от пользователя, затем перечитывает юниты.
 func (m *Client) Enable(ctx context.Context, unit string) error {
-	ctx, cancel := context.WithTimeout(ctx, callLimit)
-	defer cancel()
-	if _, _, err := m.c.EnableUnitFilesContext(ctx, []string{unit}, false, false); err != nil {
+	if err := m.enableFiles(ctx, unit); err != nil {
 		return err
 	}
 	// Без перечитывания UnitFileState остаётся прежним (NeedDaemonReload=yes), и повторный apply включал бы юнит снова.
 	return m.Reload(ctx)
+}
+
+// enableFiles - вызов EnableUnitFiles в своём пределе времени: перечитывание получает свой, а не остаток.
+func (m *Client) enableFiles(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	_, _, err := m.c.EnableUnitFilesContext(ctx, []string{unit}, false, false)
+	return err
 }
 
 // Disable выключает юнит.
