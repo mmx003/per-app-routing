@@ -500,3 +500,37 @@ func TestScanSystemDirEntriesOpenedFromCheckedDirNotByPath(t *testing.T) {
 		t.Fatalf("подкаталог открыт по подменённому пути: apps = %v", ix.Apps)
 	}
 }
+
+func TestScanSystemSubdirRequiresNoGroupOrOtherWrite(t *testing.T) {
+	tr := newTree(t)
+	sys := real(t, t.TempDir())
+	body := []byte("[Desktop Entry]\nExec=/x\n")
+	for sub, mode := range map[string]os.FileMode{"ok": 0o755, "grp": 0o775, "oth": 0o757} {
+		dir := filepath.Join(sys, sub)
+		if err := os.Mkdir(dir, 0o755); err != nil { // #nosec G301 -- каталог теста
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "y.desktop"), body, 0o644); err != nil { // #nosec G306 -- файл теста
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil { // #nosec G302 -- каталог теста; запись группе и остальным - предмет проверки
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(sys, 0o755); err != nil { // #nosec G302 -- каталог теста; umask 002 дал бы запись группе
+		t.Fatal(err)
+	}
+	old := systemOwner
+	systemOwner = uid()
+	t.Cleanup(func() { systemOwner = old })
+	ix, errs := scan(tr, Dirs{Apps: []Dir{{Path: sys}}})
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if _, ok := ix.Apps["ok-y"]; !ok || len(ix.Apps) != 1 {
+		t.Fatalf("читается только подкаталог без записи группе и остальным: apps = %v", ix.Apps)
+	}
+	if len(ix.Notes) != 2 || !strings.Contains(strings.Join(ix.Notes, "\n"), filepath.Join(sys, "grp")) || !strings.Contains(strings.Join(ix.Notes, "\n"), filepath.Join(sys, "oth")) {
+		t.Fatalf("notes = %v", ix.Notes)
+	}
+}
