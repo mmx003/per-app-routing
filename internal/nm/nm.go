@@ -3,6 +3,7 @@ package nm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -187,7 +188,7 @@ type Profile struct {
 // callFunc - вызов метода объекта NetworkManager с результатом в store (указатель); шов, через который profiles читает шину.
 type callFunc func(path dbus.ObjectPath, iface, method string, store any) error
 
-// Profiles читает все сохранённые профили (не только активные); шина или NetworkManager недоступны - ошибка. Профиль, закрытый для пользователя по connection.permissions, NetworkManager может не отдать: он в списке не виден.
+// Profiles читает все сохранённые профили (не только активные); шина или NetworkManager недоступны - ошибка. Профиль, закрытый для пользователя по connection.permissions, или удалённый во время чтения в список не входит.
 func (Live) Profiles(ctx context.Context) ([]Profile, error) {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
@@ -207,7 +208,7 @@ func (Live) Profiles(ctx context.Context) ([]Profile, error) {
 	return profiles(call, getAll)
 }
 
-// profiles собирает профили: список путей, из настроек каждого - id и uuid; активен тот, чей путь назван свойством Connection активного соединения в состоянии activated. Любой отказ чтения - ошибка целиком, как у read.
+// profiles собирает профили: список путей, из настроек каждого - id и uuid; активен тот, чей путь назван свойством Connection активного соединения в состоянии activated. Отказ чтения - ошибка целиком, как у read, кроме профиля, который пользователю не виден (hiddenProfile).
 func profiles(call callFunc, getAll getAllFunc) ([]Profile, error) {
 	var paths []dbus.ObjectPath
 	if err := call(settingsObj, ifSettings, "ListConnections", &paths); err != nil {
@@ -232,10 +233,26 @@ func profiles(call callFunc, getAll getAllFunc) ([]Profile, error) {
 	for _, p := range paths {
 		var settings map[string]map[string]dbus.Variant
 		if err := call(p, ifProfile, "GetSettings", &settings); err != nil {
+			if hiddenProfile(err) {
+				continue
+			}
 			return nil, fmt.Errorf("профиль %s: %w", p, err)
 		}
 		c := settings["connection"]
 		out = append(out, Profile{Name: str(c, "id"), UUID: str(c, "uuid"), Path: p, Active: active[p]})
 	}
 	return out, nil
+}
+
+// hiddenProfile: имена ошибок NetworkManager для закрытого по connection.permissions и удалённого профиля сняты на стенде.
+func hiddenProfile(err error) bool {
+	var de dbus.Error
+	if !errors.As(err, &de) {
+		return false
+	}
+	switch de.Name {
+	case "org.freedesktop.NetworkManager.Settings.PermissionDenied", "org.freedesktop.DBus.Error.UnknownMethod", "org.freedesktop.DBus.Error.UnknownObject":
+		return true
+	}
+	return false
 }

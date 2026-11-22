@@ -191,7 +191,7 @@ func TestProfilesListsSavedProfilesAndMarksOnlyActivatedByConnectionPath(t *test
 	}
 }
 
-func TestProfilesErrorsAreWholeSnapshotErrors(t *testing.T) {
+func TestProfilesErrorsAreWholeSnapshotErrorsExceptHiddenProfile(t *testing.T) {
 	boom := errors.New("шина молчит")
 	if _, err := profiles(profilesFake(boom)); !errors.Is(err, boom) {
 		t.Fatalf("ListConnections: %v, want ошибку шины", err)
@@ -205,6 +205,28 @@ func TestProfilesErrorsAreWholeSnapshotErrors(t *testing.T) {
 	}
 	if got, err := profiles(failOne, getAll); !errors.Is(err, boom) || got != nil {
 		t.Fatalf("профиль не прочитан: %v %v, want ошибка целиком", got, err)
+	}
+	for _, name := range []string{"org.freedesktop.NetworkManager.Settings.PermissionDenied", "org.freedesktop.DBus.Error.UnknownMethod", "org.freedesktop.DBus.Error.UnknownObject"} {
+		hidden := func(path dbus.ObjectPath, iface, method string, store any) error {
+			if method == "GetSettings" && path == op("Settings/2") {
+				return dbus.Error{Name: name, Body: []any{"нет доступа"}}
+			}
+			return call(path, iface, method, store)
+		}
+		got, err := profiles(hidden, getAll)
+		want := []Profile{{Name: "pa-vpn", UUID: "u1", Path: op("Settings/1"), Active: true}}
+		if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%s: %+v %v, want профиль пропущен, остальные видны", name, got, err)
+		}
+	}
+	other := func(path dbus.ObjectPath, iface, method string, store any) error {
+		if method == "GetSettings" && path == op("Settings/2") {
+			return dbus.Error{Name: "org.freedesktop.DBus.Error.NoReply", Body: []any{"молчит"}}
+		}
+		return call(path, iface, method, store)
+	}
+	if got, err := profiles(other, getAll); err == nil || got != nil {
+		t.Fatalf("NoReply: %v %v, want ошибка целиком", got, err)
 	}
 	failAll := func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) { return nil, boom }
 	if _, err := profiles(call, failAll); !errors.Is(err, boom) {
