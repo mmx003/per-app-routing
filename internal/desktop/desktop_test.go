@@ -459,3 +459,44 @@ func TestNeighborsOfAutostartOnlyEntry(t *testing.T) {
 		t.Fatalf("Neighbors = %v", got)
 	}
 }
+
+func TestScanSystemDirEntriesOpenedFromCheckedDirNotByPath(t *testing.T) {
+	tr := newTree(t)
+	good, bad := real(t, t.TempDir()), real(t, t.TempDir())
+	for root, body := range map[string]string{good: "[Desktop Entry]\nExec=/x\n", bad: "[Desktop Entry]\nExec=/x\nHidden=true\n"} {
+		if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil { // #nosec G301 -- каталог теста
+			t.Fatal(err)
+		}
+		for _, p := range []string{root, filepath.Join(root, "sub")} {
+			if err := os.Chmod(p, 0o755); err != nil { // #nosec G302 -- каталог теста; umask 002 дал бы запись группе
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{"x.desktop", "sub/y.desktop"} {
+			if err := os.WriteFile(filepath.Join(root, f), []byte(body), 0o644); err != nil { // #nosec G306 -- файл теста
+				t.Fatal(err)
+			}
+		}
+	}
+	link := filepath.Join(t.TempDir(), "x")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	old, oldHook := systemOwner, afterList
+	systemOwner = uid()
+	afterList = func(string) {
+		_ = os.Remove(link)
+		_ = os.Symlink(bad, link)
+	}
+	t.Cleanup(func() { systemOwner, afterList = old, oldHook })
+	ix, errs := scan(tr, Dirs{Apps: []Dir{{Path: link}}})
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if _, ok := ix.Apps["x"]; !ok {
+		t.Fatalf("файл открыт по подменённому пути: apps = %v", ix.Apps)
+	}
+	if _, ok := ix.Apps["sub-y"]; !ok {
+		t.Fatalf("подкаталог открыт по подменённому пути: apps = %v", ix.Apps)
+	}
+}

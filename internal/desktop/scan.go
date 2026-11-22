@@ -29,6 +29,9 @@ var errReported = errors.New("пропущен")
 // systemOwner - владелец системных каталогов ярлыков; переменная ради теста, который не root.
 var systemOwner uint32
 
+// afterList - шов теста: вызывается после чтения каталога, до открытия его записей.
+var afterList func(dir string)
+
 // Entry - ярлык или файл автозапуска.
 type Entry struct {
 	ID              string // имя файла без .desktop; у подкаталога - путь с - вместо /
@@ -116,7 +119,7 @@ type scanner struct {
 	ix      *Index
 }
 
-// Scan читает ярлыки и автозапуск из каталогов d. Дом пользователя читается от дома через openat2 (RESOLVE_BENEATH, без magic-ссылок): симлинки внутри дома работают, выход за дом - ярлык не найден. Системные каталоги читаются обычным открытием, если принадлежат root и закрыты на запись группе и остальным. Файл - только обычный, не больше MaxFile, открытие без блокировки; прочее - ярлык не найден. Hidden=true считается удалением: id маскируется. Ошибки - то, что помешало прочитать каталог или превысило границы.
+// Scan читает ярлыки и автозапуск из каталогов d. Дом пользователя читается от дома через openat2 (RESOLVE_BENEATH, без magic-ссылок): симлинки внутри дома работают, выход за дом - ярлык не найден. Системный каталог открывается по пути и читается, если принадлежит root и закрыт на запись группе и остальным; его подкаталоги (без следования по симлинкам, с той же проверкой) и файлы открываются от дескриптора проверенного каталога, поэтому подмена компонента пути после проверки не меняет, что читает root. Файл - только обычный, не больше MaxFile, открытие без блокировки; прочее - ярлык не найден. Hidden=true считается удалением: id маскируется. Ошибки - то, что помешало прочитать каталог или превысило границы.
 func Scan(home string, uid uint32, d Dirs, r Resolver) (*Index, []error) {
 	s := &scanner{home: filepath.Clean(home), uid: uid, res: r, homefd: -1, ix: newIndex()}
 	defer func() {
@@ -130,7 +133,7 @@ func Scan(home string, uid uint32, d Dirs, r Resolver) (*Index, []error) {
 	}{{d.Apps, false}, {d.Autostart, true}} {
 		seen := map[string]bool{}
 		for _, dir := range set.dirs {
-			s.walk(dir, "", 0, seen, set.auto)
+			s.walk(dir, "", -1, 0, seen, set.auto)
 		}
 	}
 	return s.ix, s.errs
@@ -162,7 +165,7 @@ func (s *scanner) openHome() bool {
 	return s.homefd >= 0
 }
 
-func (s *scanner) openDir(d Dir, sub string) (int, error) {
+func (s *scanner) openDir(d Dir, sub string, parent int) (int, error) {
 	if d.InHome {
 		if !s.openHome() {
 			return -1, errReported
@@ -170,7 +173,13 @@ func (s *scanner) openDir(d Dir, sub string) (int, error) {
 		return safefs.Openat2(s.homefd, s.rel(d, sub), unix.O_DIRECTORY|unix.O_RDONLY, 0, homeFlags)
 	}
 	p := filepath.Join(d.Path, sub)
-	fd, err := unix.Open(p, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	var fd int
+	var err error
+	if sub == "" {
+		fd, err = unix.Open(p, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	} else {
+		fd, err = unix.Openat(parent, path.Base(sub), unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return -1, err
 	}
@@ -187,31 +196,35 @@ func (s *scanner) openDir(d Dir, sub string) (int, error) {
 	return fd, nil
 }
 
-func (s *scanner) openFile(d Dir, sub, name string) (int, error) {
+func (s *scanner) openFile(d Dir, sub, name string, dirfd int) (int, error) {
 	const flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY
 	if d.InHome {
 		return safefs.Openat2(s.homefd, s.rel(d, path.Join(sub, name)), flags, 0, homeFlags)
 	}
-	return unix.Open(filepath.Join(d.Path, sub, name), flags|unix.O_CLOEXEC, 0)
+	return unix.Openat(dirfd, name, flags|unix.O_CLOEXEC, 0)
 }
 
-func (s *scanner) walk(d Dir, sub string, depth int, seen map[string]bool, auto bool) {
+func (s *scanner) walk(d Dir, sub string, parent, depth int, seen map[string]bool, auto bool) {
 	if s.stop {
 		return
 	}
-	fd, err := s.openDir(d, sub)
+	fd, err := s.openDir(d, sub, parent)
 	if err != nil {
 		if !skippable(err) && !errors.Is(err, errReported) {
 			s.fail("каталог ярлыков %s: %w", filepath.Join(d.Path, sub), err)
 		}
 		return
 	}
-	f := os.NewFile(uintptr(fd), d.Path) // #nosec G115 -- дескриптор из open
+	f := os.NewFile(uintptr(fd), filepath.Join(d.Path, sub)) // #nosec G115 -- дескриптор из open
+	defer func() { _ = f.Close() }()
 	ents, err := f.ReadDir(-1)
-	_ = f.Close()
 	if err != nil {
 		s.fail("каталог ярлыков %s: %w", filepath.Join(d.Path, sub), err)
 	}
+	if afterList != nil {
+		afterList(filepath.Join(d.Path, sub))
+	}
+	dirfd := int(f.Fd()) // #nosec G115 -- дескриптор из open
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	for _, e := range ents {
 		if s.stop {
@@ -221,15 +234,15 @@ func (s *scanner) walk(d Dir, sub string, depth int, seen map[string]bool, auto 
 		switch {
 		case e.IsDir():
 			if !auto && depth < maxDepth {
-				s.walk(d, path.Join(sub, name), depth+1, seen, auto)
+				s.walk(d, path.Join(sub, name), dirfd, depth+1, seen, auto)
 			}
 		case strings.HasSuffix(name, ".desktop"):
-			s.file(d, sub, name, seen, auto)
+			s.file(d, sub, name, dirfd, seen, auto)
 		}
 	}
 }
 
-func (s *scanner) file(d Dir, sub, name string, seen map[string]bool, auto bool) {
+func (s *scanner) file(d Dir, sub, name string, dirfd int, seen map[string]bool, auto bool) {
 	id := strings.ReplaceAll(strings.TrimSuffix(path.Join(sub, name), ".desktop"), "/", "-")
 	if seen[id] {
 		return
@@ -239,7 +252,7 @@ func (s *scanner) file(d Dir, sub, name string, seen map[string]bool, auto bool)
 		s.stop = true
 		return
 	}
-	fd, err := s.openFile(d, sub, name)
+	fd, err := s.openFile(d, sub, name, dirfd)
 	if err != nil {
 		return
 	}
