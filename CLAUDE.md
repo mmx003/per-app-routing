@@ -30,6 +30,11 @@
 - `internal/nfttable/` — чтение правил и снятие таблицы inet по имени, общие для nftmark и nftmasq
 - `internal/nftmasq/` — masquerade пакетов группы по метке (ADR-0001, п. 9)
 - `internal/wgdev/` — порт и адреса peer устройства WireGuard ядра по generic netlink (исключение underlay)
+- `internal/appbind/` — привязка приложений к группе: каталоги drop-in менеджера пользователя, поле `prefixes`, желаемый набор группы
+- `internal/desktop/` — чтение ярлыков .desktop и приложения с общим исполняемым файлом
+- `internal/dropout/` — поиск выпавших из группы приложений и память сообщённого (ADR-0001, п. 14)
+- `internal/hooks/` — хуки восстановления: drop-in user@, dispatcher NetworkManager, сервис и таймер сверки (ADR-0003)
+- `internal/marker/`, `internal/atomicfile/`, `internal/safefs/` — метка файлов утилиты, атомарная запись, чтение root-ом в каталогах пользователя
 - `internal/netnstest/` — перезапуск теста в своём user+net namespace; `PA_REQUIRE_NETNS=1` превращает пропуск в падение
 
 ## Правила
