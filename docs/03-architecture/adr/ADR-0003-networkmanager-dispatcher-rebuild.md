@@ -27,7 +27,7 @@ reconstructed_from:
 
 На машине автора `vpn0` создаёт `openconnect`, запущенный плагином NetworkManager
 (`nm-openconnect-service`, соединение типа `org.freedesktop.NetworkManager.openconnect`), а не
-демон Cisco `vpnagentd`: подъём и падение VPN проходят через NetworkManager (why.md:51).
+собственный демон VPN-клиента: подъём и падение VPN проходят через NetworkManager (why.md:51).
 
 ## Decision
 
@@ -90,7 +90,7 @@ reconstructed_from:
 
 ## Consequences
 
-- Positive: один механизм событий на все поддерживаемые выходы; отдельный хук под AnyConnect не нужен (why.md:51).
+- Positive: один механизм событий на все поддерживаемые выходы; отдельный хук под VPN-клиент не нужен (why.md:51).
 - Negative: системы на netplan + systemd-networkd и VPN-клиенты в обход NetworkManager не поддерживаются.
 - Risks: событие, пропущенное хуком, оставляет таблицу устаревшей до ближайшей сверки - не дольше 30 с.
 
@@ -109,7 +109,7 @@ reconstructed_from:
   NFR-001. Отвергнуто при реализации auto-restore 2026-11-22 (п. 5).
 
 - **Ubuntu Server: netplan + systemd-networkd.** Вне первой версии (why.md:19).
-- **Отдельный хук под клиент Cisco `vpnagentd`.** Снят: на машине автора `vpn0` поднимается через
+- **Отдельный хук под собственный демон VPN-клиента.** Снят: на машине автора `vpn0` поднимается через
   NetworkManager (POSTANOVKA.md:65, why.md:51).
 - **VPN-клиенты в обход NetworkManager (собственный демон, `wg-quick`).** Вне рамок первой версии (why.md:51).
 

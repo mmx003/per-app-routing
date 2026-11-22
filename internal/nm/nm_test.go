@@ -14,15 +14,15 @@ func v(x any) dbus.Variant { return dbus.MakeVariant(x) }
 
 func op(s string) dbus.ObjectPath { return dbus.ObjectPath(nmPath + s) }
 
-// Свойства сняты с NetworkManager 1.46: Wi-Fi MTS_HOME-5_DE90 на wlp3s0 и VPN office-anyconnect на vpn0 (Devices VPN - родительский Wi-Fi).
+// Свойства сняты с NetworkManager 1.46: Wi-Fi HomeWiFi на wlp3s0 и VPN office-vpn на vpn0 (Devices VPN - родительский Wi-Fi).
 func fixture() (acs []activeConn, devs []device) {
 	vpn := parseActive(map[string]dbus.Variant{
-		"Id": v("office-anyconnect"), "State": v(uint32(2)), "Vpn": v(true),
+		"Id": v("office-vpn"), "State": v(uint32(2)), "Vpn": v(true),
 		"Devices":   v([]dbus.ObjectPath{op("Devices/3")}),
 		"Ip4Config": v(op("IP4Config/9626")), "Ip6Config": v(op("IP6Config/9626")),
 	})
 	wifi := parseActive(map[string]dbus.Variant{
-		"Id": v("MTS_HOME-5_DE90"), "State": v(uint32(2)), "Vpn": v(false),
+		"Id": v("HomeWiFi"), "State": v(uint32(2)), "Vpn": v(false),
 		"Devices":   v([]dbus.ObjectPath{op("Devices/3")}),
 		"Ip4Config": v(op("IP4Config/3")), "Ip6Config": v(op("IP6Config/3")),
 	})
@@ -72,9 +72,9 @@ func TestPickIfaceVPNWithoutTunnelIsInactive(t *testing.T) {
 	if got := pickIface(vpn, devs).name(); got != "" {
 		t.Fatalf("VPN без совпадения IP-конфигурации: %q, want пусто, а не родительский wlp3s0", got)
 	}
-	got := resolve([]string{"office-anyconnect"}, []activeConn{vpn}, devs)
-	if e := got["office-anyconnect"]; e.Active || e.Err != nil {
-		t.Fatalf("office-anyconnect = %+v, want не активно", e)
+	got := resolve([]string{"office-vpn"}, []activeConn{vpn}, devs)
+	if e := got["office-vpn"]; e.Active || e.Err != nil {
+		t.Fatalf("office-vpn = %+v, want не активно", e)
 	}
 }
 
@@ -92,11 +92,11 @@ func TestResolveStates(t *testing.T) {
 		activeConn{ID: "coming", State: 1, Devices: []dbus.ObjectPath{op("Devices/3")}},
 		activeConn{ID: "nodev", State: 2},
 	)
-	got := resolve([]string{"office-anyconnect", "MTS_HOME-5_DE90", "absent", "coming", "twin", "nodev"}, acs, devs)
-	if e := got["office-anyconnect"]; !e.Active || e.Iface != "vpn0" {
-		t.Errorf("office-anyconnect = %+v", e)
+	got := resolve([]string{"office-vpn", "HomeWiFi", "absent", "coming", "twin", "nodev"}, acs, devs)
+	if e := got["office-vpn"]; !e.Active || e.Iface != "vpn0" {
+		t.Errorf("office-vpn = %+v", e)
 	}
-	if e := got["MTS_HOME-5_DE90"]; !e.Active || e.Iface != "wlp3s0" {
+	if e := got["HomeWiFi"]; !e.Active || e.Iface != "wlp3s0" {
 		t.Errorf("wifi = %+v", e)
 	}
 	for _, name := range []string{"absent", "coming", "nodev"} {
