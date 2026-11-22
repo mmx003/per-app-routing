@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,7 +40,10 @@ func statusFrom(props map[string]any) Status {
 }
 
 // Client - соединение с менеджером systemd пользователя.
-type Client struct{ c *sd.Conn }
+type Client struct {
+	c   *sd.Conn
+	bus *godbus.Conn // первое соединение Dial: им go-systemd вызывает методы менеджера; через него читаются свойства, которых нет в go-systemd; у DialSystem нет
+}
 
 // Dial подключается к закрытому сокету менеджера пользователя от root; каталог сокета принадлежит пользователю, поэтому без симлинков и со сверкой SO_PEERCRED.
 func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
@@ -55,6 +59,7 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 		return nil, err
 	}
 	var ncs []net.Conn
+	var bus *godbus.Conn
 	c, err := sd.NewConnection(func() (*godbus.Conn, error) {
 		var d net.Dialer
 		nc, err := d.DialContext(ctx, "unix", sock)
@@ -77,6 +82,9 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 			_ = conn.Close()
 			return nil, err
 		}
+		if bus == nil {
+			bus = conn
+		}
 		return conn, nil
 	})
 	if err != nil {
@@ -89,7 +97,7 @@ func Dial(ctx context.Context, runDir string, uid uint32) (*Client, error) {
 	for _, nc := range ncs {
 		_ = nc.SetDeadline(time.Time{})
 	}
-	return &Client{c: c}, nil
+	return &Client{c: c, bus: bus}, nil
 }
 
 func checkSocket(path string, fi os.FileInfo, uid uint32) error {
@@ -226,4 +234,80 @@ func DialSystem(ctx context.Context) (*Client, error) {
 		}()
 		return nil, errors.New("системный менеджер systemd: нет ответа")
 	}
+}
+
+const (
+	systemdDest = "org.freedesktop.systemd1"
+	systemdPath = "/org/freedesktop/systemd1"
+)
+
+// Environment - переменные окружения менеджера пользователя (свойство Environment): из них юниты получают XDG_DATA_DIRS и подобное.
+func (m *Client) Environment(ctx context.Context) ([]string, error) {
+	if m.bus == nil {
+		return nil, errors.New("соединение с менеджером не хранит шину")
+	}
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	var v godbus.Variant
+	call := m.bus.Object(systemdDest, systemdPath).CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, systemdDest+".Manager", "Environment")
+	if err := call.Store(&v); err != nil {
+		return nil, err
+	}
+	env, ok := v.Value().([]string)
+	if !ok {
+		return nil, fmt.Errorf("свойство Environment: тип %T, ожидался []string", v.Value())
+	}
+	return env, nil
+}
+
+// UnitPrefix - префикс имён юнитов и их тип (scope или service).
+type UnitPrefix struct{ Prefix, Type string }
+
+// UnitSlice - работающий юнит с одним из префиксов и slice, в котором он лежит.
+type UnitSlice struct {
+	Name   string
+	Slice  string
+	Prefix UnitPrefix
+}
+
+// activeStates - состояния, в которых у юнита есть процессы.
+var activeStates = map[string]bool{"active": true, "activating": true, "reloading": true, "deactivating": true}
+
+// Units перечисляет работающие юниты app-* и snap.* менеджера, чьё имя начинается с одного из префиксов и кончается на .scope или .service по типу, и читает у каждого свойство Slice.
+func (m *Client) Units(ctx context.Context, prefixes []UnitPrefix) ([]UnitSlice, error) {
+	lctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	units, err := m.c.ListUnitsByPatternsContext(lctx, nil, []string{"app-*", "snap.*"})
+	if err != nil {
+		return nil, err
+	}
+	var out []UnitSlice
+	for _, u := range units {
+		if !activeStates[u.ActiveState] {
+			continue
+		}
+		for _, p := range prefixes {
+			if !strings.HasPrefix(u.Name, p.Prefix) || !strings.HasSuffix(u.Name, "."+p.Type) {
+				continue
+			}
+			slice, err := m.slice(ctx, u.Name, p.Type)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, UnitSlice{Name: u.Name, Slice: slice, Prefix: p})
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *Client) slice(ctx context.Context, unit, typ string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	prop, err := m.c.GetUnitTypePropertyContext(ctx, unit, strings.ToUpper(typ[:1])+typ[1:], "Slice")
+	if err != nil {
+		return "", fmt.Errorf("юнит %s: %w", unit, err)
+	}
+	s, _ := prop.Value.Value().(string)
+	return s, nil
 }

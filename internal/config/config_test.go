@@ -221,3 +221,99 @@ func TestLoadMissingAndOversizeAndNotRegular(t *testing.T) {
 		t.Fatalf("каталог: %v", errs)
 	}
 }
+
+// --- apps ---
+
+const appsHead = "groups:\n  vpn:\n    user: alice\n    exit: office\n"
+
+func appsOf(t *testing.T, tail string) []string {
+	t.Helper()
+	cfg, errs := parse(t, appsHead+tail)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	return cfg.Groups[0].Apps
+}
+
+func TestAppsAbsentEmptyAndValid(t *testing.T) {
+	if got := appsOf(t, ""); got != nil {
+		t.Fatalf("без поля apps = %v, want nil", got)
+	}
+	if got := appsOf(t, "    apps: []\n"); len(got) != 0 {
+		t.Fatalf("apps: [] = %v", got)
+	}
+	got := appsOf(t, "    apps: [discord_discord, org.kde.kate, a+b-c, 0ad, X]\n")
+	if strings.Join(got, ",") != "discord_discord,org.kde.kate,a+b-c,0ad,X" {
+		t.Fatalf("apps = %v", got)
+	}
+}
+
+func TestAppsInvalidIDsReportedAtElement(t *testing.T) {
+	long := strings.Repeat("a", 129)
+	for _, id := range []string{"''", "a.desktop", "a/b", "-a", ".a", "a b", "'a\\x00'", "яндекс", "a@b", "a%", long, "'a\\n'"} {
+		_, errs := parse(t, appsHead+"    apps: ["+id+"]\n")
+		if len(errs) != 1 || !strings.HasPrefix(errs[0], "c.yaml:5:") || !strings.Contains(errs[0], "apps") {
+			t.Errorf("id %s: ошибки %q, want одна c.yaml:5:... про apps", id, errs)
+		}
+	}
+}
+
+func TestAppsWrongShapes(t *testing.T) {
+	for name, tail := range map[string]string{
+		"строка":    "    apps: discord\n",
+		"null":      "    apps:\n",
+		"словарь":   "    apps: {a: b}\n",
+		"число":     "    apps: [1]\n",
+		"bool":      "    apps: [true]\n",
+		"null-элем": "    apps: [~]\n",
+		"вложенный": "    apps: [[a]]\n",
+	} {
+		_, errs := parse(t, appsHead+tail)
+		if len(errs) == 0 {
+			t.Errorf("%s: принято", name)
+		}
+	}
+}
+
+func TestAppsDuplicateInGroupPointsAtSecond(t *testing.T) {
+	_, errs := parse(t, appsHead+"    apps: [a, b, a]\n")
+	if len(errs) != 1 || !strings.Contains(errs[0], "c.yaml:5:") || !strings.Contains(errs[0], "повтор") {
+		t.Fatalf("ошибки %q", errs)
+	}
+}
+
+func lookupByName(name string) (User, error) {
+	uids := map[string]uint32{"alice": 1000, "bob": 1001}
+	return User{UID: uids[name], GID: uids[name], Home: "/home/" + name}, nil
+}
+
+func parseUsers(t *testing.T, src string) []string {
+	t.Helper()
+	_, errs := Parse("c.yaml", []byte(src), lookupByName)
+	var out []string
+	for _, e := range errs {
+		out = append(out, e.Error())
+	}
+	return out
+}
+
+func TestAppsSameIDInTwoGroupsOfOneUserIsError(t *testing.T) {
+	errs := parseUsers(t, "groups:\n  a:\n    user: alice\n    exit: x\n    apps: [chat]\n  b:\n    user: alice\n    exit: y\n    apps: [other, chat]\n")
+	if len(errs) != 1 || !strings.Contains(errs[0], "c.yaml:9:") || !strings.Contains(errs[0], "группе a") {
+		t.Fatalf("ошибки %q, want одна на строке 9 про группу a", errs)
+	}
+}
+
+func TestAppsSameIDOfTwoUsersIsAllowed(t *testing.T) {
+	if errs := parseUsers(t, "groups:\n  a:\n    user: alice\n    exit: x\n    apps: [chat]\n  b:\n    user: bob\n    exit: y\n    apps: [chat]\n"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+}
+
+func TestAppsSameIDOfOneUserUnderOneUIDDifferentLoginsIsError(t *testing.T) {
+	look := func(name string) (User, error) { return User{UID: 1000, GID: 1000, Home: "/home/x"}, nil }
+	_, errs := Parse("c.yaml", []byte("groups:\n  a:\n    user: alice\n    exit: x\n    apps: [chat]\n  b:\n    user: \"1000\"\n    exit: y\n    apps: [chat]\n"), look)
+	if len(errs) != 1 {
+		t.Fatalf("ошибки %v: один uid - один пользователь", errs)
+	}
+}

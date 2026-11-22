@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/marker"
+	"per-app-routing/internal/safefs"
 )
 
 var (
@@ -29,13 +30,7 @@ const (
 var unitDirParts = []string{".config", "systemd", "user"}
 
 func openat2(dirfd int, path string, flags, mode uint64) (int, error) {
-	for {
-		fd, err := unix.Openat2(dirfd, path, &unix.OpenHow{Flags: flags | unix.O_CLOEXEC, Mode: mode, Resolve: resolve})
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		return fd, err
-	}
+	return safefs.Openat2(dirfd, path, flags, mode, resolve)
 }
 
 func isLink(err error) bool { return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV) }
@@ -153,16 +148,24 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 	if cur != nil && !marker.IsOwn(cur) {
 		return false, fmt.Errorf("%s/%s/%s: %w", home, strings.Join(unitDirParts, "/"), name, ErrForeign)
 	}
+	if err := writeFile(dirfd, name, data, uid, gid); err != nil {
+		return false, err
+	}
+	return true, unix.Fsync(dirfd)
+}
+
+// writeFile пишет файл name в открытый каталог через временный файл и rename: файл виден целиком или не виден; владелец - пользователь, права 0644.
+func writeFile(dirfd int, name string, data []byte, uid, gid uint32) error {
 	tmp := fmt.Sprintf(".%s.tmp-%d", name, os.Getpid())
 	fd, err := openat2(dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o644)
 	if err != nil {
-		return false, fmt.Errorf("временный файл юнита: %w", err)
+		return fmt.Errorf("временный файл %s: %w", name, err)
 	}
 	f := os.NewFile(uintptr(fd), tmp)
-	fail := func(err error) (bool, error) {
+	fail := func(err error) error {
 		_ = f.Close()
 		_ = unix.Unlinkat(dirfd, tmp, 0)
-		return false, err
+		return err
 	}
 	if err := f.Chown(int(uid), int(gid)); err != nil { // #nosec G115 -- uid и gid из /etc/passwd
 		return fail(err)
@@ -175,13 +178,13 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 	}
 	if err := f.Close(); err != nil {
 		_ = unix.Unlinkat(dirfd, tmp, 0)
-		return false, err
+		return err
 	}
 	if err := unix.Renameat(dirfd, tmp, dirfd, name); err != nil {
 		_ = unix.Unlinkat(dirfd, tmp, 0)
-		return false, fmt.Errorf("запись юнита %s: %w", name, err)
+		return fmt.Errorf("запись %s: %w", name, err)
 	}
-	return true, unix.Fsync(dirfd)
+	return nil
 }
 
 // CheckSlice сообщает, есть ли файл юнита slice группы; файл без маркера утилиты - ErrForeign.

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/config"
+	"per-app-routing/internal/desktop"
 	"per-app-routing/internal/hooks"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
@@ -72,6 +73,8 @@ type Manager interface {
 	Start(ctx context.Context, unit string) error
 	Stop(ctx context.Context, unit string) error
 	Enqueue(ctx context.Context, unit string) error
+	Environment(ctx context.Context) ([]string, error)
+	Units(ctx context.Context, prefixes []userunit.UnitPrefix) ([]userunit.UnitSlice, error)
 	Close()
 }
 
@@ -99,6 +102,18 @@ type UnitFiles interface {
 	Remove(home string, uid uint32, group string) (bool, error)
 }
 
+// DropInFiles - файлы drop-in привязки приложений в каталогах юнитов пользователя.
+type DropInFiles interface {
+	List(home string, uid uint32) ([]userunit.DropIn, error)
+	Write(home string, uid, gid uint32, dir string, data []byte) (bool, error)
+	Remove(home string, uid uint32, dir string) (bool, error)
+}
+
+// Desktops - поиск ярлыков пользователя по окружению его менеджера (nil - умолчания XDG).
+type Desktops interface {
+	Scan(home string, uid uint32, env []string) (*desktop.Index, []error)
+}
+
 // Deps - всё, чем Run касается внешнего мира.
 type Deps struct {
 	Euid      int
@@ -111,6 +126,8 @@ type Deps struct {
 	NFT       NFT
 	Managers  UserManagers
 	Units     UnitFiles
+	DropIns   DropInFiles
+	Desktops  Desktops
 	SlicePath func(g config.Group) string
 	Flags     Flags
 	System    SystemManager
@@ -158,6 +175,8 @@ func Live(exits Exits) Deps {
 		NFT:       liveNFT{},
 		Managers:  liveManagers{runDir: "/run/user"},
 		Units:     liveUnits{},
+		DropIns:   liveDropIns{},
+		Desktops:  liveDesktops{},
 		SlicePath: SlicePath,
 		Flags:     userunit.LiveFlags(),
 		System:    liveSystem{},
@@ -262,4 +281,24 @@ func (liveUnits) Check(home string, uid uint32, group string) (bool, error) {
 
 func (liveUnits) Remove(home string, uid uint32, group string) (bool, error) {
 	return userunit.RemoveSlice(home, uid, group)
+}
+
+type liveDropIns struct{}
+
+func (liveDropIns) List(home string, uid uint32) ([]userunit.DropIn, error) {
+	return userunit.ListDropIns(home, uid)
+}
+
+func (liveDropIns) Write(home string, uid, gid uint32, dir string, data []byte) (bool, error) {
+	return userunit.WriteDropIn(home, uid, gid, dir, data)
+}
+
+func (liveDropIns) Remove(home string, uid uint32, dir string) (bool, error) {
+	return userunit.RemoveDropIn(home, uid, dir)
+}
+
+type liveDesktops struct{}
+
+func (liveDesktops) Scan(home string, uid uint32, env []string) (*desktop.Index, []error) {
+	return desktop.Scan(home, uid, desktop.DirsFor(home, env), desktop.Resolver{})
 }

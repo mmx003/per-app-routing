@@ -65,7 +65,13 @@ func (noManager) Disable(context.Context, string) error { return nil }
 func (noManager) Start(context.Context, string) error   { return nil }
 func (noManager) Stop(context.Context, string) error    { return nil }
 func (noManager) Enqueue(context.Context, string) error { return nil }
-func (noManager) Close()                                {}
+func (noManager) Environment(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (noManager) Units(context.Context, []userunit.UnitPrefix) ([]userunit.UnitSlice, error) {
+	return nil, nil
+}
+func (noManager) Close() {}
 
 func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
 

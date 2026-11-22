@@ -6,19 +6,7 @@ STAND=${STAND:-ubuntu@192.168.1.15}; PVE=${PVE:-root@pve.lan}; VMID=${VMID:-230}
 ORACLE=${ORACLE:-http://192.168.1.78:8080/}; EXIT_IP=${EXIT_IP:-10.99.0.2}; PLAIN_IP=${PLAIN_IP:-192.168.1.15}; GUID=1001; LIM=30; LOG=/var/log/pa-e2e-loop.log
 SLICE_DIR=/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/vpn.slice
 [ "$VMID" = 230 ] || { echo "стенд только VM 230"; exit 1; }
-SO=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5)
-S() { ssh "${SO[@]}" "$STAND" "$@"; }
-now() { date +%s.%N; }
-FAIL=0; HOLD=""; SUMMARY=(); LEAKS_EXCLUDED=""
-ok() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else echo "  НЕ ТАК: $1 (получено '$2', ожидалось '$3')"; FAIL=1; fi; }
-vt() { S 'date +%s'; }
-pve() { ssh "${SO[@]}" "$PVE" "$@" 2>&1 | grep -v -E '^perl:|LANGUAGE|LC_|LANG =|are supported|^\s*$'; }
-wait_ssh() { local t0; t0=$(now); until S true 2>/dev/null; do awk -v a="$t0" -v b="$(now)" 'BEGIN{exit !(b-a>240)}' && return 1; sleep 3; done; }
-wait_user() { local want=$1 i; for i in $(seq 1 60); do [ "$(S 'systemctl is-active user@1001.service' 2>/dev/null)" = "$want" ] && return 0; sleep 1; done; return 1; }
-rollback() { pve "qm rollback $VMID $SNAP"; pve "qm status $VMID" | grep -q running || pve "qm start $VMID"; wait_ssh || { echo "стенд не поднялся"; exit 1; }; }
-# сеанс пользователя - настоящий вход по ssh с терминалом, без keepalive: держится, пока жив клиент
-login() { ssh -n -tt -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=0 pauser@${STAND#*@} 'exec sleep 86400' >/dev/null 2>&1 & HOLD=$!; wait_user active || { echo "  НЕ ТАК: вход не поднял user@1001"; FAIL=1; }; }
-logout() { [ -n "$HOLD" ] && { kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; }; HOLD=""; }
+. "$(dirname "${BASH_SOURCE[0]}")/e2e-lib.sh"
 # underlay: исключение в таблице nft утилиты против ListenPort и адреса peer wg0 (у pa-vpn порт случайный, меняется при каждом подъёме)
 underlay() { S 'p=$(sudo wg show wg0 listen-port 2>/dev/null); e=$(sudo wg show wg0 endpoints 2>/dev/null | awk "{print \$2}"); w="$p>$e"; t=$(sudo nft list chain inet per_app_routing out 2>/dev/null); c=$(echo "$t" | grep -o "underlay:[^\"]*" | cut -d: -f2- | xargs); r=$(echo "$t" | grep "ip daddr ${e%:*} " | grep "udp sport $p " | grep -c "udp dport ${e##*:} "); [ -n "$p" ] && [ "$c" = "$w" ] && [ "$r" = 1 ] && echo совпадает || echo "nft=[$c] правил=[$r] wg=[$w]"'; }
 # window_udp <порт>: процесс группы шлёт UDP с бывшего ListenPort к оракулу на порт 9 и к адресу вне peer; печатает исход каждой отправки

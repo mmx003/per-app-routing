@@ -31,6 +31,7 @@ type group struct {
 	iface  string
 	under  []nftmark.Underlay // исключения underlay, без которых маршрут через выход WireGuard не добавляется
 	failed bool
+	held   bool // выходы групп не получены от NetworkManager: drop-in приложений не пишутся, лежащие остаются
 	active bool
 	stale  []netlink.Rule
 }
@@ -58,6 +59,10 @@ type run struct {
 	foreign  *state.Occupied
 	managers map[uint32]managerSlot
 	underlay []nftmark.Underlay
+	all      []*group                   // группы конфига (или снимка при восстановлении)
+	cur      *state.State               // состояние ручного apply: у кого из пользователей могут лежать drop-in
+	walked   map[uint32]bool            // пользователи, чьи drop-in приложений уже сверены в units
+	appsLeft map[string]map[uint32]bool // группа -> пользователи, у которых её drop-in снять не вышло
 }
 
 // Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
@@ -68,7 +73,7 @@ type Mode struct {
 
 // Run сводит систему к конфигу (apply) или к снимку последнего применённого (Mode.Restore); результат - код возврата: 0 - всё применено, 1 - часть не применена, 3 - ошибка конфига, 4 - нет root.
 func Run(ctx context.Context, d Deps, p Paths, mode Mode) int {
-	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}}
+	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}, walked: map[uint32]bool{}, appsLeft: map[string]map[uint32]bool{}}
 	defer r.closeManagers()
 	code := r.execute()
 	switch {
@@ -192,6 +197,7 @@ func (r *run) apply() int {
 
 	cur := st.Clone()
 	cur.Applied = appliedOf(cfg.Groups)
+	r.cur = &cur
 	r.allocate(groups, occ, &cur)
 	if !cur.Equal(st) {
 		if err := state.Save(r.p.StateDir, cur); err != nil {
@@ -203,6 +209,7 @@ func (r *run) apply() int {
 	saved := cur.Clone()
 
 	marksOK := r.converge(groups)
+	r.sweepRest()
 	if marksOK {
 		r.syncMasq(groups, false)
 		for _, g := range groups {
@@ -355,20 +362,23 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		}
 	}
 	exits := map[string]nm.Exit{}
+	resolveFailed := false
 	if len(names) > 0 {
 		var err error
 		if exits, err = r.d.Exits.Resolve(r.ctx, names); err != nil {
 			r.warnf("NetworkManager: %v: выходы групп считаются неактивными", err)
 			exits = map[string]nm.Exit{}
+			resolveFailed = true
 		}
 	}
 	under, wgErr := r.wireGuard(exits)
 	out := make([]*group, 0, len(cfgs))
 	for _, c := range cfgs {
-		g := &group{cfg: c, path: r.d.SlicePath(c)}
+		g := &group{cfg: c, path: r.d.SlicePath(c), held: resolveFailed}
 		e := exits[c.Exit]
 		switch {
 		case e.Err != nil:
+			g.held = true
 			r.warnf("группа %s: выход %q: %v", c.Name, c.Exit, e.Err)
 		case e.Active:
 			if idx, err := r.d.Net.LinkIndex(e.Iface); err != nil {
@@ -383,6 +393,7 @@ func (r *run) groups(cfgs []config.Group) []*group {
 		}
 		out = append(out, g)
 	}
+	r.all = out
 	return out
 }
 
@@ -504,6 +515,13 @@ func (r *run) units(groups []*group) {
 				r.changed("группа %s: записан юнит %s", g.cfg.Name, userunit.UnitName(g.cfg.Name))
 			}
 		}
+		// Drop-in приложений - после юнита slice своей группы: без юнита systemd создал бы неявный slice без AssertPathExists.
+		var bound *appsPlan
+		if !r.mode.Restore {
+			var ch bool
+			ch, bound = r.syncApps(uid, m, list[0].cfg.Home, list[0].cfg.GID)
+			reload = reload || ch
+		}
 		if reload {
 			if err := m.Reload(r.ctx); err != nil {
 				for _, g := range list {
@@ -512,6 +530,9 @@ func (r *run) units(groups []*group) {
 				continue
 			}
 			r.changed("пользователь %s: юниты перечитаны", list[0].cfg.User)
+		}
+		if bound != nil {
+			r.warnRunning(m, bound)
 		}
 		for _, g := range list {
 			if !g.failed {
@@ -837,6 +858,10 @@ func (r *run) removeGroups(cfg config.Config, cur *state.State) {
 	sort.Strings(gone)
 	for _, name := range gone {
 		sg := cur.Groups[name]
+		if len(r.appsLeft[name]) > 0 {
+			r.warnf("группа %s: drop-in приложений не сняты - снятие группы отложено", name)
+			continue
+		}
 		if !r.removeNetwork(name, sg) {
 			continue
 		}
@@ -867,7 +892,7 @@ func (r *run) dropFormer(groups []*group, cur *state.State) {
 func (r *run) removeUnits(name string, owners []state.Owner) []state.Owner {
 	var left []state.Owner
 	for _, o := range owners {
-		if !r.removeUnit(name, o) {
+		if r.appsLeft[name][o.UID] || !r.removeUnit(name, o) {
 			left = append(left, o)
 		}
 	}

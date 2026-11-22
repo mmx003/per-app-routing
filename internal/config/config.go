@@ -13,6 +13,8 @@ import (
 	"syscall"
 
 	"go.yaml.in/yaml/v3"
+
+	"per-app-routing/internal/appbind"
 )
 
 // MaxSize - наибольший размер файла конфига.
@@ -34,7 +36,8 @@ type Group struct {
 	UID    uint32
 	GID    uint32
 	Home   string
-	Line   int // строка ключа группы в файле
+	Apps   []string // id приложений (имя ярлыка без .desktop), привязанных к группе; нет привязок - nil
+	Line   int      // строка ключа группы в файле
 }
 
 // Config - проверенный конфиг; группы отсортированы по имени.
@@ -183,6 +186,13 @@ type parser struct {
 	lookup Lookup
 	errs   []error
 	groups []Group
+	refs   []appRef // привязки всех групп в порядке файла: для проверки одного id в двух группах пользователя
+}
+
+// appRef - id из apps группы с местом в файле и пользователем группы (uid, а при неудачном поиске - логин).
+type appRef struct {
+	group, user, id string
+	line, col       int
 }
 
 func (p *parser) errf(n *yaml.Node, format string, args ...any) {
@@ -236,6 +246,7 @@ func (p *parser) top(root *yaml.Node) {
 	for _, e := range p.entries(groups, "groups", "группа") {
 		p.group(e.key, e.val)
 	}
+	p.sharedApps()
 }
 
 func (p *parser) group(key, val *yaml.Node) {
@@ -248,6 +259,7 @@ func (p *parser) group(key, val *yaml.Node) {
 	}
 	var haveUser, haveExit bool
 	var userNode *yaml.Node
+	var apps []appPos
 	for _, e := range p.entries(val, "группа "+g.Name, "поле") {
 		switch e.key.Value {
 		case "user":
@@ -260,6 +272,8 @@ func (p *parser) group(key, val *yaml.Node) {
 			g.LAN = p.boolean(e.key, e.val, g.LAN)
 		case "strict":
 			g.Strict = p.boolean(e.key, e.val, g.Strict)
+		case "apps":
+			g.Apps, apps = p.apps(e.val)
 		default:
 			p.errf(e.key, "неизвестное поле %s", e.key.Value)
 		}
@@ -276,8 +290,73 @@ func (p *parser) group(key, val *yaml.Node) {
 			p.errf(userNode, "пользователь %q не найден: %v", g.User, err)
 		}
 		g.UID, g.GID, g.Home = u.UID, u.GID, u.Home
+		owner := "логин " + g.User
+		if err == nil {
+			owner = "uid " + strconv.FormatUint(uint64(u.UID), 10)
+		}
+		for _, a := range apps {
+			p.refs = append(p.refs, appRef{group: g.Name, user: owner, id: a.id, line: a.line, col: a.col})
+		}
 	}
 	p.groups = append(p.groups, g)
+}
+
+// appPos - id приложения и место его элемента в файле.
+type appPos struct {
+	id        string
+	line, col int
+}
+
+// apps - список id приложений: только строки, каждый id проверяет appbind.ValidID, повтор в группе - ошибка; ошибочные элементы не попадают в результат.
+func (p *parser) apps(val *yaml.Node) ([]string, []appPos) {
+	switch {
+	case val.Kind == yaml.AliasNode:
+		p.errf(val, "алиасы YAML не поддерживаются")
+		return nil, nil
+	case val.Kind != yaml.SequenceNode:
+		p.errf(val, "поле apps: ожидается список строк")
+		return nil, nil
+	}
+	var ids []string
+	var pos []appPos
+	first := map[string]int{}
+	for _, item := range val.Content {
+		switch {
+		case item.Kind == yaml.AliasNode:
+			p.errf(item, "алиасы YAML не поддерживаются")
+			continue
+		case item.Kind != yaml.ScalarNode || item.Tag != "!!str":
+			p.errf(item, "поле apps: элемент должен быть строкой")
+			continue
+		}
+		if err := appbind.ValidID(item.Value); err != nil {
+			p.errf(item, "поле apps: %v", err)
+			continue
+		}
+		if line, ok := first[item.Value]; ok {
+			p.errf(item, "повтор приложения %q (первый раз в строке %d)", item.Value, line)
+			continue
+		}
+		first[item.Value] = item.Line
+		ids = append(ids, item.Value)
+		pos = append(pos, appPos{item.Value, item.Line, item.Column})
+	}
+	return ids, pos
+}
+
+// sharedApps: один id у двух групп одного пользователя - ошибка на элементе второй группы; у разных пользователей допустимо.
+func (p *parser) sharedApps() {
+	type key struct{ user, id string }
+	seen := map[key]appRef{}
+	for _, r := range p.refs {
+		k := key{r.user, r.id}
+		if f, ok := seen[k]; ok {
+			p.errs = append(p.errs, &Error{Path: p.path, Line: r.line, Col: r.col,
+				Msg: fmt.Sprintf("приложение %q уже привязано к группе %s того же пользователя (строка %d)", r.id, f.group, f.line)})
+			continue
+		}
+		seen[k] = r
+	}
 }
 
 // text - непустая строка; пустое значение - ошибка.

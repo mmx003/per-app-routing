@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"per-app-routing/internal/config"
+	"per-app-routing/internal/desktop"
+	"per-app-routing/internal/marker"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
 	"per-app-routing/internal/nm"
@@ -56,6 +59,15 @@ type fake struct {
 	flags    map[string]bool // открытые флаги групп: uid/группа
 	dials    map[uint32]int  // сколько раз открывали менеджер пользователя
 
+	dropErr  map[string]error  // сбой по ключу uid/каталог: симлинк, чужой владелец
+	dropins  map[string][]byte // файлы drop-in приложений: uid/каталог
+	index    *desktop.Index    // что находит поиск ярлыков; nil - ничего
+	scanErrs []error
+	listed   map[uint32]int                  // сколько раз перечисляли drop-in пользователя
+	scanEnvs [][]string                      // окружения, с которыми спрашивали поиск ярлыков
+	envs     map[uint32][]string             // окружение менеджера пользователя
+	live     map[uint32][]userunit.UnitSlice // работающие юниты приложений менеджера пользователя
+
 	ruleAddErr error
 	fail       map[string]error // сбой по имени операции: Reload, Enable, Disable, Start, RuleDel, RouteAdd, RouteDel, SetMarks, Remove
 	dialErr    map[uint32]error
@@ -80,6 +92,11 @@ func newFake() *fake {
 		marks:   map[string]nftmark.LoadedRule{},
 		flags:   map[string]bool{},
 		dials:   map[uint32]int{},
+		dropins: map[string][]byte{},
+		listed:  map[uint32]int{},
+		dropErr: map[string]error{},
+		envs:    map[uint32][]string{},
+		live:    map[uint32][]userunit.UnitSlice{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
 			"bob":   {UID: 1001, GID: 1001, Home: "/home/bob"},
@@ -418,6 +435,102 @@ func (f *fake) Dial(_ context.Context, uid uint32) (Manager, error) {
 
 func (m *fakeMgr) Close() {}
 
+func (m *fakeMgr) Environment(context.Context) ([]string, error) {
+	if err := m.f.fail["Environment"]; err != nil {
+		return nil, err
+	}
+	m.f.logf("Environment %d", m.uid)
+	return m.f.envs[m.uid], nil
+}
+
+func (m *fakeMgr) Units(_ context.Context, prefixes []userunit.UnitPrefix) ([]userunit.UnitSlice, error) {
+	if err := m.f.fail["Units"]; err != nil {
+		return nil, err
+	}
+	m.f.logf("Units %d", m.uid)
+	var out []userunit.UnitSlice
+	for _, u := range m.f.live[m.uid] {
+		for _, p := range prefixes {
+			if strings.HasPrefix(u.Name, p.Prefix) && strings.HasSuffix(u.Name, "."+p.Type) {
+				u.Prefix = p
+				out = append(out, u)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// fakeDropIns - файлы drop-in приложений в памяти; журнал изменяющих вызовов.
+type fakeDropIns struct{ f *fake }
+
+func dk(uid uint32, dir string) string { return fmt.Sprintf("%d/%s", uid, dir) }
+
+func (d fakeDropIns) List(_ string, uid uint32) ([]userunit.DropIn, error) {
+	d.f.listed[uid]++
+	if err := d.f.fail["ListDropIns"]; err != nil {
+		return nil, err
+	}
+	var out []userunit.DropIn
+	for _, k := range slices.Sorted(maps.Keys(d.f.dropins)) {
+		if dir, ok := strings.CutPrefix(k, fmt.Sprintf("%d/", uid)); ok {
+			data := d.f.dropins[k]
+			out = append(out, userunit.DropIn{Dir: dir, Data: data, Own: marker.IsOwn(data), Err: d.f.dropErr[k]})
+		}
+	}
+	return out, nil
+}
+
+func (d fakeDropIns) Write(_ string, uid, _ uint32, dir string, data []byte) (bool, error) {
+	if err := d.f.fail["WriteDropIn"]; err != nil {
+		return false, err
+	}
+	k := dk(uid, dir)
+	if err := d.f.dropErr[k]; err != nil {
+		return false, err
+	}
+	if cur, ok := d.f.dropins[k]; ok {
+		if bytes.Equal(cur, data) {
+			return false, nil
+		}
+		if !marker.IsOwn(cur) {
+			return false, userunit.ErrForeign
+		}
+	}
+	d.f.dropins[k] = data
+	d.f.logf("WriteDropIn uid=%d %s", uid, dir)
+	return true, nil
+}
+
+func (d fakeDropIns) Remove(_ string, uid uint32, dir string) (bool, error) {
+	if err := d.f.fail["RemoveDropIn"]; err != nil {
+		return false, err
+	}
+	k := dk(uid, dir)
+	cur, ok := d.f.dropins[k]
+	if !ok {
+		return false, nil
+	}
+	if !marker.IsOwn(cur) {
+		return false, userunit.ErrForeign
+	}
+	delete(d.f.dropins, k)
+	d.f.logf("RemoveDropIn uid=%d %s", uid, dir)
+	return true, nil
+}
+
+// fakeDesktops - поиск ярлыков: готовый индекс и окружение, с которым спросили.
+type fakeDesktops struct{ f *fake }
+
+func (d fakeDesktops) Scan(_ string, uid uint32, env []string) (*desktop.Index, []error) {
+	d.f.scanEnvs = append(d.f.scanEnvs, env)
+	d.f.logf("Scan %d", uid)
+	if d.f.index == nil {
+		return desktop.IndexOf(nil, nil), d.f.scanErrs
+	}
+	return d.f.index, d.f.scanErrs
+}
+
 func (m *fakeMgr) Reload(context.Context) error {
 	if err := m.f.fail["Reload"]; err != nil {
 		return err
@@ -602,6 +715,8 @@ func (e *env) deps() Deps {
 		NFT:       e.f,
 		Managers:  e.f,
 		Units:     e.f,
+		DropIns:   fakeDropIns{e.f},
+		Desktops:  fakeDesktops{e.f},
 		SlicePath: SlicePath,
 		Flags:     fakeFlags{e.f},
 		System:    fakeSystem{e.f},
