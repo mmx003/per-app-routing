@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"per-app-routing/internal/apply"
 	"per-app-routing/internal/nm"
@@ -68,6 +69,7 @@ func (noManager) Enqueue(context.Context, string) error { return nil }
 func (noManager) Environment(context.Context) ([]string, error) {
 	return nil, nil
 }
+func (noManager) StartTime(context.Context) (time.Time, error) { return time.Time{}, nil }
 func (noManager) Units(context.Context, []userunit.UnitPrefix) ([]userunit.UnitSlice, error) {
 	return nil, nil
 }

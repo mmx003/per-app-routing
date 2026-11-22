@@ -75,6 +75,8 @@ type Manager interface {
 	Stop(ctx context.Context, unit string) error
 	Enqueue(ctx context.Context, unit string) error
 	Environment(ctx context.Context) ([]string, error)
+	// StartTime - когда менеджер стартовал: environment.d он читает при старте и при daemon-reload.
+	StartTime(ctx context.Context) (time.Time, error)
 	Units(ctx context.Context, prefixes []userunit.UnitPrefix) ([]userunit.UnitSlice, error)
 	Close()
 }
@@ -114,6 +116,7 @@ type DropInFiles interface {
 type EnvFiles interface {
 	Write(home string, uid, gid uint32, data []byte) (bool, error)
 	Remove(home string, uid uint32) (bool, error)
+	ModTime(home string, uid uint32) (time.Time, error)
 }
 
 // Desktops - поиск ярлыков пользователя по окружению его менеджера (nil - умолчания XDG).
@@ -314,6 +317,10 @@ func (liveEnvFiles) Write(home string, uid, gid uint32, data []byte) (bool, erro
 
 func (liveEnvFiles) Remove(home string, uid uint32) (bool, error) {
 	return userunit.RemoveEnvFile(home, uid)
+}
+
+func (liveEnvFiles) ModTime(home string, uid uint32) (time.Time, error) {
+	return userunit.EnvFileModTime(home, uid)
 }
 
 type liveDesktops struct{}

@@ -58,8 +58,8 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 			env = nil
 		}
 		idx, scanned = r.scanDesktops(uid, env, home, user)
-		if r.syncEnvFile(uid, gid, home, user, envWrite) && envErr == nil && !appbind.ServiceModeSet(env) {
-			r.info("пользователь %s: выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами (%s в окружении менеджера пользователя ещё нет)", user, appbind.KDEServiceMode)
+		if r.syncEnvFile(uid, gid, home, user, envWrite) && envErr == nil && r.envFileUnread(m, uid, home) {
+			r.info("пользователь %s: выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами", user)
 		}
 	} else {
 		r.syncEnvFile(uid, gid, home, user, envHeldOf(groups))
@@ -80,6 +80,16 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 	return changed, &appsPlan{plan: plan, prot: prot, user: user}
 }
 
+// envFileUnread - файл новее старта менеджера, то есть сеанс его не читал; Environment менеджера не признак: его обновляет daemon-reload. Время неизвестно - true.
+func (r *run) envFileUnread(m Manager, uid uint32, home string) bool {
+	started, err := m.StartTime(r.ctx)
+	if err != nil {
+		return true
+	}
+	written, err := r.d.EnvFiles.ModTime(home, uid)
+	return err != nil || written.After(started)
+}
+
 // scanDesktops ищет ярлыки по окружению менеджера пользователя (nil - умолчания XDG); scanned=false - поиск не удался, предупреждать об отсутствующем ярлыке нельзя.
 func (r *run) scanDesktops(uid uint32, env []string, home, user string) (*desktop.Index, bool) {
 	idx, errs := r.d.Desktops.Scan(home, uid, env)
@@ -97,8 +107,8 @@ func (r *run) scanDesktops(uid uint32, env []string, home, user string) (*deskto
 type envWant int
 
 const (
-	envKeep   envWant = iota // группы с apps есть, но защищены: файл не пишется и не снимается
-	envWrite                 // есть незащищённая группа с apps
+	envKeep   envWant = iota // у пользователя есть группа с apps, а писать файл нельзя (группа защищена или gid неизвестен, как в sweepRest): не пишется и не снимается
+	envWrite                 // есть незащищённая группа с apps; единственный источник - вызов syncApps с gid
 	envRemove                // групп с apps у пользователя нет
 )
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -40,6 +41,36 @@ func TestWriteEnvFileCreatesOwnedDirIsIdempotentAndRestoresEdited(t *testing.T) 
 	}
 	if got, _ := os.ReadFile(envFile(home)); string(got) != string(data) {
 		t.Fatalf("не восстановлен: %q", got)
+	}
+}
+
+func TestEnvFileModTimeFollowsRewriteNotRepeat(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if _, err := EnvFileModTime(home, uid); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("нет файла: %v", err)
+	}
+	if _, err := WriteEnvFile(home, uid, gid, appbind.EnvContent()); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(1_600_000_000, 0)
+	if err := os.Chtimes(envFile(home), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if ch, err := WriteEnvFile(home, uid, gid, appbind.EnvContent()); err != nil || ch {
+		t.Fatalf("повтор: %v, %v", ch, err)
+	}
+	if got, err := EnvFileModTime(home, uid); err != nil || !got.Equal(old) {
+		t.Fatalf("повтор записи сдвинул время: %v, %v", got, err)
+	}
+	if err := os.WriteFile(envFile(home), []byte("# per-app-routing: правка\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteEnvFile(home, uid, gid, appbind.EnvContent()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := EnvFileModTime(home, uid); err != nil || !got.After(old) {
+		t.Fatalf("переписанный файл: %v, %v", got, err)
 	}
 }
 

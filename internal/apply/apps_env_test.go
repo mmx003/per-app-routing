@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,24 +61,41 @@ func TestAppsKDEServiceFileAbsentWithoutApps(t *testing.T) {
 	}
 }
 
-func TestAppsKDEServiceRelogHintEveryRunWhileVariableMissingCodeUnchanged(t *testing.T) {
+// Признак подсказки - сеанс начат до записи файла, а не окружение менеджера: daemon-reload первого же apply кладёт переменную в Environment, сеанс KDE при этом прежний.
+func TestAppsKDEServiceRelogHintEveryRunUntilSessionRestartedCodeUnchanged(t *testing.T) {
 	const hint = "выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами"
 	e := newEnv(t, boundCfg("[discord]"))
-	for i := range 2 {
+	for i := range 3 {
 		mustCode(t, e, 0)
 		if !strings.Contains(e.stderr.String(), hint) {
 			t.Fatalf("запуск %d: нет подсказки: %s", i, e.stderr.String())
 		}
+		if i == 0 && !slices.Contains(e.f.envs[1000], kdeService) {
+			t.Fatalf("фальшивый менеджер не перечитал environment.d при Reload: %v", e.f.envs[1000])
+		}
 	}
-	e.f.envs[1000] = []string{"XDG_DATA_DIRS=/opt/share", kdeService}
+	e.f.relogin(1000)
 	mustCode(t, e, 0)
 	if strings.Contains(e.stderr.String(), "выйдите из сеанса") {
-		t.Fatalf("переменная в окружении менеджера есть, а подсказка напечатана: %s", e.stderr.String())
+		t.Fatalf("менеджер стартовал после записи файла, а подсказка напечатана: %s", e.stderr.String())
 	}
-	e.f.envs[1000] = []string{"KDE_APPLICATIONS_AS_SERVICE=0"}
+	e.f.envFiles[1000] = []byte("# per-app-routing: правка\nFOO=bar\n")
 	mustCode(t, e, 0)
-	if !strings.Contains(e.stderr.String(), "выйдите из сеанса") {
-		t.Fatalf("значение не 1, а подсказки нет: %s", e.stderr.String())
+	if !strings.Contains(e.stderr.String(), hint) {
+		t.Fatalf("файл переписан после входа, а подсказки нет: %s", e.stderr.String())
+	}
+}
+
+func TestAppsKDEServiceHintPrintedWhenStartOrFileTimeUnknown(t *testing.T) {
+	for _, op := range []string{"StartTime", "ModTime"} {
+		e := newEnv(t, boundCfg("[discord]"))
+		mustCode(t, e, 0)
+		e.f.relogin(1000)
+		e.f.fail[op] = errors.New("нет")
+		mustCode(t, e, 0)
+		if !strings.Contains(e.stderr.String(), "выйдите из сеанса") {
+			t.Fatalf("%s не прочитан, а подсказки нет: %s", op, e.stderr.String())
+		}
 	}
 }
 

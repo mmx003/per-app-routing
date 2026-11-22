@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -616,6 +617,17 @@ func TestEnvOfChecksType(t *testing.T) {
 	}
 	if _, err := envOf(godbus.MakeVariant("A=1")); err == nil || !strings.Contains(err.Error(), "ожидался []string") {
 		t.Fatalf("строка: %v", err)
+	}
+}
+
+func TestStartOfChecksTypeAndRange(t *testing.T) {
+	if got, err := startOf(godbus.MakeVariant(uint64(1794757519457340))); err != nil || got.UnixMicro() != 1794757519457340 {
+		t.Fatalf("uint64: %v, %v", got, err)
+	}
+	for _, v := range []any{"x", int64(5), uint64(0), uint64(math.MaxUint64)} {
+		if _, err := startOf(godbus.MakeVariant(v)); err == nil {
+			t.Fatalf("%v: ошибки нет", v)
+		}
 	}
 }
 

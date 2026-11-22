@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 
@@ -90,7 +89,7 @@ func Prefixes(id string) []Unit {
 	}
 }
 
-// SnapPrefix - каталог drop-in scope snap-приложения; ok=false - имя snap или приложения не подходит для имени юнита.
+// SnapPrefix - каталог drop-in scope snap-приложения (накрывает и `<app>-...` того же snap, config.md «Известные ограничения»); ok=false - имя snap или приложения не подходит для имени юнита.
 func SnapPrefix(snap, app string) (Unit, bool) {
 	if !snapRe.MatchString(snap) || !snapRe.MatchString(app) {
 		return Unit{}, false
@@ -119,11 +118,6 @@ const KDEServiceMode = "KDE_APPLICATIONS_AS_SERVICE=1"
 // EnvContent - файл окружения менеджера пользователя: маркер утилиты первой строкой.
 func EnvContent() []byte {
 	return []byte(marker.Prefix + "режим службы KDE для привязанных приложений; файл ведёт утилита\n" + KDEServiceMode + "\n")
-}
-
-// ServiceModeSet - окружение менеджера уже содержит режим службы KDE.
-func ServiceModeSet(env []string) bool {
-	return slices.Contains(env, KDEServiceMode)
 }
 
 const sliceKey = "Slice="

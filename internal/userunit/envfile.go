@@ -2,6 +2,8 @@ package userunit
 
 import (
 	"errors"
+	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -35,6 +37,28 @@ func WriteEnvFile(home string, uid, gid uint32, data []byte) (changed bool, err 
 	}
 	defer func() { _ = unix.Close(dirfd); _ = unix.Close(parentfd) }()
 	return putOwned(dirfd, envDir, appbind.EnvFile, data, uid, gid)
+}
+
+// EnvFileModTime - время изменения файла окружения утилиты; файла нет - ENOENT, симлинк - ErrSymlink.
+func EnvFileModTime(home string, uid uint32) (time.Time, error) {
+	dirfd, parentfd, err := openEnvDir(home, uid, 0, false)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = unix.Close(dirfd); _ = unix.Close(parentfd) }()
+	fd, err := openat2(dirfd, appbind.EnvFile, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if isLink(err) {
+			return time.Time{}, fmt.Errorf("%s: %w", appbind.EnvFile, ErrSymlink)
+		}
+		return time.Time{}, fmt.Errorf("%s: %w", appbind.EnvFile, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(st.Mtim.Unix()), nil
 }
 
 // RemoveEnvFile удаляет файл окружения утилиты и каталог environment.d, если он опустел; файла нет - (false, nil), файл без маркера - ErrForeign.

@@ -56,7 +56,7 @@ ok "файла режима службы KDE нет" "$(S "sudo test -e $ENVF &&
 
 echo "== 2. apply: drop-in после юнита slice, приложение, сосед по исполняемому файлу и автозапуск через выход"
 ok "код apply" "$(applyc | tail -1)" 0
-ok "подсказка «выйдите из сеанса и войдите снова» (в окружении менеджера переменной ещё не было)" "$(S "grep -c 'выйдите из сеанса и войдите снова' /tmp/apply.out")" 1
+ok "подсказка «выйдите из сеанса и войдите снова» (файл режима службы новее старта менеджера)" "$(S "grep -c 'выйдите из сеанса и войдите снова' /tmp/apply.out")" 1
 ok "файлов утилиты: по 4 каталога на paapp, на соседа patwo (тот же исполняемый файл) и на paauto" "$(files)" 12
 ok "файл режима службы KDE: маркер и KDE_APPLICATIONS_AS_SERVICE=1" "$(S "sudo sh -c \"head -c 19 $ENVF; sed -n 2p $ENVF\"" | tr '\n' '|')" "# per-app-routing: KDE_APPLICATIONS_AS_SERVICE=1|"
 kde_run paapp ONE;  ok "KDE 5, сеанс Plasma 5.27 (scope + переменные менеджера): адрес выхода с первого пакета" "$ADDR" "$EXIT_IP"; ok "KDE 5: процесс в slice группы" "$SL" vpn.slice

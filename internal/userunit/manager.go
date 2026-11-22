@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -266,6 +267,32 @@ func (m *Client) Environment(ctx context.Context) ([]string, error) {
 	return envOf(v)
 }
 
+// StartTime - старт менеджера пользователя (UserspaceTimestamp): Environment менеджера обновляет и daemon-reload, поэтому о начале сеанса говорит только он.
+func (m *Client) StartTime(ctx context.Context) (time.Time, error) {
+	if m.bus == nil {
+		return time.Time{}, errors.New("соединение с менеджером не хранит шину")
+	}
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	var v godbus.Variant
+	call := m.bus.Object(systemdDest, systemdPath).CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, systemdDest+".Manager", "UserspaceTimestamp")
+	if err := call.Store(&v); err != nil {
+		return time.Time{}, err
+	}
+	return startOf(v)
+}
+
+func startOf(v godbus.Variant) (time.Time, error) {
+	us, ok := v.Value().(uint64)
+	if !ok {
+		return time.Time{}, fmt.Errorf("свойство UserspaceTimestamp: тип %T, ожидался uint64", v.Value())
+	}
+	if us == 0 || us > math.MaxInt64/1000 {
+		return time.Time{}, fmt.Errorf("свойство UserspaceTimestamp: значение %d непригодно", us)
+	}
+	return time.UnixMicro(int64(us)), nil
+}
+
 func envOf(v godbus.Variant) ([]string, error) {
 	env, ok := v.Value().([]string)
 	if !ok {
@@ -315,7 +342,7 @@ func withSlices(ctx context.Context, units []UnitSlice, slice func(ctx context.C
 	return out, nil
 }
 
-// matchUnits оставляет работающие юниты с одним из префиксов и суффиксом .scope или .service по его типу; первый подошедший префикс.
+// matchUnits (префикс, как в drop-in: snap.<snap>.<app>- берёт и <app>-...) оставляет работающие юниты с одним из префиксов и суффиксом .scope или .service по его типу; первый подошедший префикс.
 func matchUnits(units []sd.UnitStatus, prefixes []UnitPrefix) []UnitSlice {
 	var out []UnitSlice
 	for _, u := range units {

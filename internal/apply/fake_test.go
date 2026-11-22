@@ -67,6 +67,10 @@ type fake struct {
 	listed   map[uint32]int                  // сколько раз перечисляли drop-in пользователя
 	scanEnvs [][]string                      // окружения, с которыми спрашивали поиск ярлыков
 	envs     map[uint32][]string             // окружение менеджера пользователя
+	t0       time.Time                       // старт менеджеров по умолчанию; часы фальшивой файловой системы идут от него
+	clock    time.Time                       // время последней записи файла режима службы
+	mgrStart map[uint32]time.Time            // старт менеджера пользователя, если не t0
+	envMod   map[uint32]time.Time            // время изменения файла режима службы
 	live     map[uint32][]userunit.UnitSlice // работающие юниты приложений менеджера пользователя
 
 	ruleAddErr error
@@ -98,6 +102,8 @@ func newFake() *fake {
 		listed:   map[uint32]int{},
 		dropErr:  map[string]error{},
 		envs:     map[uint32][]string{},
+		mgrStart: map[uint32]time.Time{},
+		envMod:   map[uint32]time.Time{},
 		live:     map[uint32][]userunit.UnitSlice{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
@@ -105,6 +111,8 @@ func newFake() *fake {
 		},
 	}
 	f.routes[0] = mainRoutes()
+	f.t0 = time.Unix(1_700_000_000, 0)
+	f.clock = f.t0
 	return f
 }
 
@@ -537,8 +545,26 @@ func (e fakeEnvFiles) Write(_ string, uid, _ uint32, data []byte) (bool, error) 
 		}
 	}
 	e.f.envFiles[uid] = data
+	e.f.clock = e.f.clock.Add(time.Minute)
+	e.f.envMod[uid] = e.f.clock
 	e.f.logf("WriteEnvFile uid=%d", uid)
 	return true, nil
+}
+
+func (e fakeEnvFiles) ModTime(_ string, uid uint32) (time.Time, error) {
+	if err := e.f.fail["ModTime"]; err != nil {
+		return time.Time{}, err
+	}
+	if _, ok := e.f.envFiles[uid]; !ok {
+		return time.Time{}, os.ErrNotExist
+	}
+	return e.f.envMod[uid], nil
+}
+
+// relogin - менеджер пользователя перезапущен после последней записи файла режима службы (новый вход).
+func (f *fake) relogin(uid uint32) {
+	f.mgrStart[uid] = f.clock.Add(time.Second)
+	f.envs[uid] = append(slices.DeleteFunc(slices.Clone(f.envs[uid]), func(s string) bool { return s == kdeService }), kdeService)
 }
 
 func (e fakeEnvFiles) Remove(_ string, uid uint32) (bool, error) {
@@ -578,7 +604,21 @@ func (m *fakeMgr) Reload(context.Context) error {
 		return nil
 	}
 	m.f.logf("Reload %d", m.uid)
+	// daemon-reload перечитывает environment.d в окружение менеджера, сеанс пользователя от этого не меняется.
+	if cur, ok := m.f.envFiles[m.uid]; ok && marker.IsOwn(cur) && !slices.Contains(m.f.envs[m.uid], kdeService) {
+		m.f.envs[m.uid] = append(slices.Clone(m.f.envs[m.uid]), kdeService)
+	}
 	return nil
+}
+
+func (m *fakeMgr) StartTime(context.Context) (time.Time, error) {
+	if err := m.f.fail["StartTime"]; err != nil {
+		return time.Time{}, err
+	}
+	if s, ok := m.f.mgrStart[m.uid]; ok {
+		return s, nil
+	}
+	return m.f.t0, nil
 }
 
 func (m *fakeMgr) Status(_ context.Context, unit string) (userunit.Status, error) {
