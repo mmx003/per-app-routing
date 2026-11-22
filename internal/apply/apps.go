@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -51,7 +52,17 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 	var idx *desktop.Index
 	scanned := false
 	if scan {
-		idx, scanned = r.scanDesktops(uid, m, home, user)
+		env, envErr := m.Environment(r.ctx)
+		if envErr != nil {
+			r.warnf("окружение менеджера пользователя %s: %v: каталоги ярлыков по умолчанию", user, envErr)
+			env = nil
+		}
+		idx, scanned = r.scanDesktops(uid, env, home, user)
+		if r.syncEnvFile(uid, gid, home, user, envWrite) && envErr == nil && !appbind.ServiceModeSet(env) {
+			r.info("пользователь %s: выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами (%s в окружении менеджера пользователя ещё нет)", user, appbind.KDEServiceMode)
+		}
+	} else {
+		r.syncEnvFile(uid, gid, home, user, envWantOf(groups))
 	}
 	plan := appbind.Compute(ga, idx)
 	for _, n := range slices.Compact(slices.Sorted(slices.Values(plan.Notes))) {
@@ -69,13 +80,8 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 	return changed, &appsPlan{plan: plan, prot: prot, user: user}
 }
 
-// scanDesktops ищет ярлыки по окружению менеджера пользователя; scanned=false - поиск не удался, предупреждать об отсутствующем ярлыке нельзя.
-func (r *run) scanDesktops(uid uint32, m Manager, home, user string) (*desktop.Index, bool) {
-	env, err := m.Environment(r.ctx)
-	if err != nil {
-		r.warnf("окружение менеджера пользователя %s: %v: каталоги ярлыков по умолчанию", user, err)
-		env = nil
-	}
+// scanDesktops ищет ярлыки по окружению менеджера пользователя (nil - умолчания XDG); scanned=false - поиск не удался, предупреждать об отсутствующем ярлыке нельзя.
+func (r *run) scanDesktops(uid uint32, env []string, home, user string) (*desktop.Index, bool) {
 	idx, errs := r.d.Desktops.Scan(home, uid, env)
 	for _, e := range errs {
 		r.warnf("пользователь %s: %v", user, e)
@@ -86,6 +92,60 @@ func (r *run) scanDesktops(uid uint32, m Manager, home, user string) (*desktop.I
 		}
 	}
 	return idx, len(errs) == 0
+}
+
+type envWant int
+
+const (
+	envKeep   envWant = iota // группы с apps есть, но защищены: файл не пишется и не снимается
+	envWrite                 // есть незащищённая группа с apps
+	envRemove                // групп с apps у пользователя нет
+)
+
+// envWantOf - что делать с файлом режима службы KDE по группам пользователя из конфига.
+func envWantOf(groups []*group) envWant {
+	want := envRemove
+	for _, g := range groups {
+		switch {
+		case len(g.cfg.Apps) == 0:
+		case g.failed || g.held:
+			want = envKeep
+		default:
+			return envWrite
+		}
+	}
+	return want
+}
+
+// syncEnvFile приводит файл режима службы KDE пользователя к желаемому; результат - файл утилиты на месте (записан или уже лежит). Менеджер он не перечитывает: environment.d читается при старте менеджера.
+func (r *run) syncEnvFile(uid, gid uint32, home, who string, want envWant) bool {
+	path := filepath.Join(home, ".config/environment.d", appbind.EnvFile)
+	switch want {
+	case envWrite:
+		ch, err := r.d.EnvFiles.Write(home, uid, gid, appbind.EnvContent())
+		switch {
+		case errors.Is(err, userunit.ErrForeign):
+			r.warnf("%s: чужой файл, не тронут: режим службы KDE не включён", path)
+			return false
+		case err != nil:
+			r.warnf("пользователь %s: режим службы KDE, файл %s: %v", who, path, err)
+			return false
+		case ch:
+			r.changed("пользователь %s: записан файл режима службы KDE %s", who, path)
+		}
+		return true
+	case envRemove:
+		ch, err := r.d.EnvFiles.Remove(home, uid)
+		switch {
+		case errors.Is(err, userunit.ErrForeign):
+			r.warnf("%s: чужой файл, не тронут", path)
+		case err != nil:
+			r.warnf("пользователь %s: режим службы KDE, файл %s: %v", who, path, err)
+		case ch:
+			r.changed("пользователь %s: снят файл режима службы KDE %s", who, path)
+		}
+	}
+	return false
 }
 
 func (r *run) warnConflicts(user string, p appbind.Plan) {
@@ -208,6 +268,9 @@ func (r *run) sweep(uid uint32, home string, prot map[string]bool, want map[stri
 				continue
 			}
 		case inWant:
+			if !r.holds(uid, group) {
+				r.warnf("%s: Slice= называет группу %q, которой пользователь не владеет: файл не тронут, снятие группы не откладывается", dropInPath(home, d.Dir), group)
+			}
 			r.left(group, uid)
 			continue
 		case r.formerOwner(uid, group):
@@ -241,7 +304,20 @@ func (r *run) sweep(uid uint32, home string, prot map[string]bool, want map[stri
 	return n
 }
 
+// holds - группа числится за пользователем: в конфиге его, либо в состоянии он её владелец или прежний владелец. Имя группы в файле лежит в доме пользователя и записано им самим: чужой группе отсрочку снятия такой файл не даёт.
+func (r *run) holds(uid uint32, group string) bool {
+	if r.ownedBy(uid, group) {
+		return true
+	}
+	sg, ok := r.cur.Groups[group]
+	return ok && (sg.UID == uid || slices.ContainsFunc(sg.Former, func(o state.Owner) bool { return o.UID == uid }))
+}
+
+// left откладывает снятие группы, у которой у пользователя остался файл; группе, которой пользователь не владеет, отсрочки нет.
 func (r *run) left(group string, uid uint32) {
+	if !r.holds(uid, group) {
+		return
+	}
 	if r.appsLeft[group] == nil {
 		r.appsLeft[group] = map[uint32]bool{}
 	}
@@ -288,6 +364,9 @@ func (r *run) sweepRest(marksOK bool) {
 		}
 		if r.sweep(uid, home, prot, want, true, marksOK) > 0 {
 			r.reloadAfterSweep(uid)
+		}
+		if !r.walked[uid] {
+			r.syncEnvFile(uid, 0, home, fmt.Sprintf("uid %d", uid), envWantOf(r.groupsOf(uid)))
 		}
 	}
 }

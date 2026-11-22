@@ -110,6 +110,12 @@ type DropInFiles interface {
 	Remove(home string, uid uint32, dir string) (bool, error)
 }
 
+// EnvFiles - файл окружения менеджера пользователя (режим службы KDE): ведёт только ручной apply.
+type EnvFiles interface {
+	Write(home string, uid, gid uint32, data []byte) (bool, error)
+	Remove(home string, uid uint32) (bool, error)
+}
+
 // Desktops - поиск ярлыков пользователя по окружению его менеджера (nil - умолчания XDG).
 type Desktops interface {
 	Scan(home string, uid uint32, env []string) (*desktop.Index, []error)
@@ -128,6 +134,7 @@ type Deps struct {
 	Managers  UserManagers
 	Units     UnitFiles
 	DropIns   DropInFiles
+	EnvFiles  EnvFiles
 	Desktops  Desktops
 	SlicePath func(g config.Group) string
 	Flags     Flags
@@ -177,6 +184,7 @@ func Live(exits Exits) Deps {
 		Managers:  liveManagers{runDir: "/run/user"},
 		Units:     liveUnits{},
 		DropIns:   liveDropIns{},
+		EnvFiles:  liveEnvFiles{},
 		Desktops:  liveDesktops{},
 		SlicePath: SlicePath,
 		Flags:     userunit.LiveFlags(),
@@ -296,6 +304,16 @@ func (liveDropIns) Write(home string, uid, gid uint32, dir string, data []byte) 
 
 func (liveDropIns) Remove(home string, uid uint32, dir string) (bool, error) {
 	return userunit.RemoveDropIn(home, uid, dir)
+}
+
+type liveEnvFiles struct{}
+
+func (liveEnvFiles) Write(home string, uid, gid uint32, data []byte) (bool, error) {
+	return userunit.WriteEnvFile(home, uid, gid, data)
+}
+
+func (liveEnvFiles) Remove(home string, uid uint32) (bool, error) {
+	return userunit.RemoveEnvFile(home, uid)
 }
 
 type liveDesktops struct{}

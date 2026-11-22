@@ -34,13 +34,18 @@ func openat2(dirfd int, path string, flags, mode uint64) (int, error) {
 
 func isLink(err error) bool { return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV) }
 
-// openUnitDir: дом открывается обычным путём (им распоряжается root) с проверкой владельца, дальше каждый компонент идёт через openat2 без симлинков.
+// openUnitDir открывает ~/.config/systemd/user.
 func openUnitDir(home string, uid, gid uint32, create bool) (int, error) {
+	return openHomeDir(home, uid, gid, unitDirParts, create)
+}
+
+// openHomeDir: дом открывается обычным путём (им распоряжается root) с проверкой владельца, дальше каждый компонент parts идёт через openat2 без симлинков; create - недостающие создаются 0700 с владельцем пользователя.
+func openHomeDir(home string, uid, gid uint32, parts []string, create bool) (int, error) {
 	fd, err := safefs.OpenHome(home, uid)
 	if err != nil {
 		return -1, err
 	}
-	for _, part := range unitDirParts {
+	for _, part := range parts {
 		next, err := openat2(fd, part, unix.O_DIRECTORY|unix.O_RDONLY, 0)
 		if errors.Is(err, unix.ENOENT) && create {
 			if err = mkdirOwned(fd, part, uid, gid); err == nil {
@@ -131,6 +136,47 @@ func WriteSlice(home string, uid, gid uint32, group string) (changed bool, err e
 		return false, err
 	}
 	return true, unix.Fsync(dirfd)
+}
+
+// putOwned записывает файл name утилиты в открытый каталог dirfd; содержимое совпало - файл не трогается (changed=false); файл без маркера - ErrForeign; label - имя каталога для сообщений.
+func putOwned(dirfd int, label, name string, data []byte, uid, gid uint32) (changed bool, err error) {
+	cur, err := readUnit(dirfd, name)
+	if err != nil {
+		return false, err
+	}
+	if cur != nil && bytes.Equal(cur, data) {
+		return false, nil
+	}
+	if cur != nil && !marker.IsOwn(cur) {
+		return false, fmt.Errorf("%s/%s: %w", label, name, ErrForeign)
+	}
+	if err := writeFile(dirfd, name, data, uid, gid); err != nil {
+		return false, err
+	}
+	return true, unix.Fsync(dirfd)
+}
+
+// unlinkOwn удаляет файл name утилиты из открытого каталога dirfd; файла нет - (false, nil), файл без маркера - ErrForeign.
+func unlinkOwn(dirfd int, label, name string) (removed bool, err error) {
+	cur, err := readUnit(dirfd, name)
+	if err != nil || cur == nil {
+		return false, err
+	}
+	if !marker.IsOwn(cur) {
+		return false, fmt.Errorf("%s/%s: %w", label, name, ErrForeign)
+	}
+	if err := unix.Unlinkat(dirfd, name, 0); err != nil {
+		return false, fmt.Errorf("удаление %s/%s: %w", label, name, err)
+	}
+	return true, unix.Fsync(dirfd)
+}
+
+// rmdirIfEmpty удаляет каталог dir из parentfd, если он опустел; каталог с чужими файлами (50-oom.conf) не пуст: rmdir откажет, это не ошибка.
+func rmdirIfEmpty(parentfd int, dir string) error {
+	if err := unix.Unlinkat(parentfd, dir, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("удаление каталога %s: %w", dir, err)
+	}
+	return unix.Fsync(parentfd)
 }
 
 // writeFile пишет файл name в открытый каталог через временный файл и rename: файл виден целиком или не виден; владелец - пользователь, права 0644.

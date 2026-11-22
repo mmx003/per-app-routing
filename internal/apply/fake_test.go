@@ -59,6 +59,7 @@ type fake struct {
 	flags    map[string]bool // открытые флаги групп: uid/группа
 	dials    map[uint32]int  // сколько раз открывали менеджер пользователя
 
+	envFiles map[uint32][]byte // файл режима службы KDE по uid
 	dropErr  map[string]error  // сбой по ключу uid/каталог: симлинк, чужой владелец
 	dropins  map[string][]byte // файлы drop-in приложений: uid/каталог
 	index    *desktop.Index    // что находит поиск ярлыков; nil - ничего
@@ -78,25 +79,26 @@ type fake struct {
 
 func newFake() *fake {
 	f := &fake{
-		routes:  map[int][]netlink.Route{},
-		links:   map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
-		fail:    map[string]error{},
-		dialErr: map[uint32]error{},
-		exits:   map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
-		running: map[uint32]bool{1000: true, 1001: true},
-		status:  map[string]userunit.Status{},
-		units:   map[string]bool{},
-		foreign: map[string]bool{},
-		ids:     map[string]uint64{},
-		nextID:  100,
-		marks:   map[string]nftmark.LoadedRule{},
-		flags:   map[string]bool{},
-		dials:   map[uint32]int{},
-		dropins: map[string][]byte{},
-		listed:  map[uint32]int{},
-		dropErr: map[string]error{},
-		envs:    map[uint32][]string{},
-		live:    map[uint32][]userunit.UnitSlice{},
+		routes:   map[int][]netlink.Route{},
+		links:    map[string]int{"lo": 1, "wlp": wlpIdx, "vpn": vpnIdx},
+		fail:     map[string]error{},
+		dialErr:  map[uint32]error{},
+		exits:    map[string]nm.Exit{"Office": {Active: true, Iface: "vpn"}, "Home": {Active: true, Iface: "wlp"}},
+		running:  map[uint32]bool{1000: true, 1001: true},
+		status:   map[string]userunit.Status{},
+		units:    map[string]bool{},
+		foreign:  map[string]bool{},
+		ids:      map[string]uint64{},
+		nextID:   100,
+		marks:    map[string]nftmark.LoadedRule{},
+		flags:    map[string]bool{},
+		dials:    map[uint32]int{},
+		dropins:  map[string][]byte{},
+		envFiles: map[uint32][]byte{},
+		listed:   map[uint32]int{},
+		dropErr:  map[string]error{},
+		envs:     map[uint32][]string{},
+		live:     map[uint32][]userunit.UnitSlice{},
 		users: map[string]config.User{
 			"alice": {UID: 1000, GID: 1000, Home: "/home/alice"},
 			"bob":   {UID: 1001, GID: 1001, Home: "/home/bob"},
@@ -519,6 +521,42 @@ func (d fakeDropIns) Remove(_ string, uid uint32, dir string) (bool, error) {
 	return true, nil
 }
 
+// fakeEnvFiles - файл режима службы KDE пользователя в памяти.
+type fakeEnvFiles struct{ f *fake }
+
+func (e fakeEnvFiles) Write(_ string, uid, _ uint32, data []byte) (bool, error) {
+	if err := e.f.fail["WriteEnvFile"]; err != nil {
+		return false, err
+	}
+	if cur, ok := e.f.envFiles[uid]; ok {
+		if bytes.Equal(cur, data) {
+			return false, nil
+		}
+		if !marker.IsOwn(cur) {
+			return false, userunit.ErrForeign
+		}
+	}
+	e.f.envFiles[uid] = data
+	e.f.logf("WriteEnvFile uid=%d", uid)
+	return true, nil
+}
+
+func (e fakeEnvFiles) Remove(_ string, uid uint32) (bool, error) {
+	if err := e.f.fail["RemoveEnvFile"]; err != nil {
+		return false, err
+	}
+	cur, ok := e.f.envFiles[uid]
+	if !ok {
+		return false, nil
+	}
+	if !marker.IsOwn(cur) {
+		return false, userunit.ErrForeign
+	}
+	delete(e.f.envFiles, uid)
+	e.f.logf("RemoveEnvFile uid=%d", uid)
+	return true, nil
+}
+
 // fakeDesktops - поиск ярлыков: готовый индекс и окружение, с которым спросили.
 type fakeDesktops struct{ f *fake }
 
@@ -716,6 +754,7 @@ func (e *env) deps() Deps {
 		Managers:  e.f,
 		Units:     e.f,
 		DropIns:   fakeDropIns{e.f},
+		EnvFiles:  fakeEnvFiles{e.f},
 		Desktops:  fakeDesktops{e.f},
 		SlicePath: SlicePath,
 		Flags:     fakeFlags{e.f},

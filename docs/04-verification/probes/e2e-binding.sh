@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# E2E привязки приложений на стенде pa-e2e (VM 230; pauser, выход pa-vpn/wg0, оракул отвечает адресом клиента): запуск e2e-binding.sh <путь к bin/pa>, откат qm rollback 230 clean до и после. Приложение запускается лаунчером KDE 5 (kioclient5 exec из kde-cli-tools, без экрана: QT_QPA_PLATFORM=offscreen) в двух режимах: KDE_APPLICATIONS_AS_SERVICE=1 (служба app-<id>@<uuid>.service, проверяется) и KDE_APPLICATIONS_AS_SCOPE=1 (scope app-<id>-<uuid>.scope: процесс рождается до переноса в scope, пункт ОТКРЫТО до решения владельца продукта), и автозапуском systemd (systemd-xdg-autostart-generator: app-<id>@autostart.service); схемы GNOME, KDE 6 и flatpak воспроизводятся systemd-run с теми же именами юнитов: оболочек GNOME и KDE 6 на стенде нет.
+# E2E привязки приложений на стенде pa-e2e (VM 230; pauser, выход pa-vpn/wg0, оракул отвечает адресом клиента): запуск e2e-binding.sh <путь к bin/pa>, откат qm rollback 230 clean до и после. Приложение запускается лаунчером KDE 5 (kioclient5 exec из kde-cli-tools, без экрана: QT_QPA_PLATFORM=offscreen) в окружении сеанса Plasma 5.27 (KDE_APPLICATIONS_AS_SCOPE=1 плюс переменные окружения менеджера пользователя: файл environment.d утилиты даёт KDE_APPLICATIONS_AS_SERVICE=1, и KIO запускает службу app-<id>@<uuid>.service, процесс рождается внутри юнита) и автозапуском systemd (systemd-xdg-autostart-generator: app-<id>@autostart.service); схемы GNOME, KDE 6 и flatpak воспроизводятся systemd-run с теми же именами юнитов: оболочек GNOME и KDE 6 на стенде нет.
 set -u
 PA=$(realpath "${1:?путь к bin/pa}")
 STAND=${STAND:-ubuntu@192.168.1.15}; PVE=${PVE:-root@pve.lan}; VMID=${VMID:-230}; SNAP=${SNAP:-clean}
 ORACLE=${ORACLE:-http://192.168.1.78:8080/}; EXIT_IP=${EXIT_IP:-10.99.0.2}; PLAIN_IP=${PLAIN_IP:-192.168.1.15}; GUID=1001
 [ "$VMID" = 230 ] || { echo "стенд только VM 230"; exit 1; }
 . "$(dirname "${BASH_SOURCE[0]}")/e2e-lib.sh"
-H=/home/pauser; DROP=$H/.config/systemd/user; APPS=$H/.local/share/applications; AUTO=$H/.config/autostart; N=0; OPEN=0
-# open_item <что> <получено> <ожидалось>: пункт без решения владельца продукта - не зелёный и не расхождение, итог пробы не выдаёт приёмку
-open_item() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else echo "  ОТКРЫТО: $1 (получено '$2', ожидалось '$3'): решение владельца продукта о режиме scope KDE 5, release-002.md, «Остатки риска»"; OPEN=1; fi; }
+H=/home/pauser; DROP=$H/.config/systemd/user; APPS=$H/.local/share/applications; AUTO=$H/.config/autostart; ENVF=$H/.config/environment.d/90-per-app-routing.conf; N=0
 PU="sudo runuser -u pauser -- env XDG_RUNTIME_DIR=/run/user/$GUID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$GUID/bus"
 # app_ip <scope|service> <имя юнита>: адрес, который видит оракул у юнита с этим именем; пусто - нет ответа
 app_ip() {
@@ -16,12 +14,16 @@ app_ip() {
   else S "$PU timeout 15 systemd-run --user --quiet --wait --pipe --unit=$2 curl -s -m 4 $ORACLE 2>/dev/null"; fi
 }
 newname() { N=$((N+1)); echo "$1$N$RANDOM"; }
-# kde_start <id> <метка>: запуск ярлыка лаунчером KDE; приложение (скрипт /usr/local/bin/paapp или paauto) пишет адрес оракула в /tmp/pa-e2e-out.<метка> и живёт ещё 5 с
-kde_start() { S "sudo rm -f /tmp/pa-e2e-out.$2; $PU env QT_QPA_PLATFORM=offscreen KDE_APPLICATIONS_AS_${3:-SERVICE}=1 timeout 25 kioclient5 exec $APPS/$1.desktop >/dev/null 2>&1; echo \$?"; }
+# kde_start <id> <метка> [SESSION|SCOPE]: запуск ярлыка лаунчером KDE; приложение (скрипт /usr/local/bin/paapp или paauto) пишет адрес оракула в /tmp/pa-e2e-out.<метка> и живёт ещё 5 с. SESSION (по умолчанию) - окружение сеанса Plasma 5.27: KDE_APPLICATIONS_AS_SCOPE=1 плюс KDE_APPLICATIONS_AS_SERVICE=1, если оно есть в окружении менеджера пользователя; SCOPE - только KDE_APPLICATIONS_AS_SCOPE=1 (факт, как было бы без файла утилиты)
+kde_start() {
+  local ev="KDE_APPLICATIONS_AS_SCOPE=1"
+  [ "${3:-SESSION}" = SESSION ] && ev="$ev \$($PU systemctl --user show-environment | grep -x 'KDE_APPLICATIONS_AS_SERVICE=1')"
+  S "sudo rm -f /tmp/pa-e2e-out.$2; $PU env QT_QPA_PLATFORM=offscreen $ev timeout 25 kioclient5 exec $APPS/$1.desktop >/dev/null 2>&1; echo \$?"
+}
 kde_addr() { local i a; for i in $(seq 1 12); do a=$(S "cat /tmp/pa-e2e-out.$1 2>/dev/null"); [ -n "$a" ] && { echo "$a"; return; }; sleep 1; done; echo "нет ответа"; }
 # kde_slice <метка>: slice cgroup процесса приложения, пока оно живо; пусто - процесса нет
 kde_slice() { S "p=\$(pgrep -f '^/bin/sh /usr/local/bin/[a-z]* $1\$' | head -1); [ -n \"\$p\" ] && sed -n 's#^0::.*/\\([^/]*\\)/[^/]*\$#\\1#p' /proc/\$p/cgroup"; }
-kde_run() { RC=$(kde_start "$1" "$2" "${3:-SERVICE}"); sleep 1.5; SL=$(kde_slice "$2"); ADDR=$(kde_addr "$2"); }
+kde_run() { RC=$(kde_start "$1" "$2" "${3:-SESSION}"); sleep 1.5; SL=$(kde_slice "$2"); ADDR=$(kde_addr "$2"); }
 files() { S "sudo sh -c \"grep -l '^# per-app-routing: ' $DROP/*.d/90-per-app-routing.conf 2>/dev/null | wc -l\""; }
 cfg() { S "printf 'groups:\n  vpn:\n    user: pauser\n    exit: pa-vpn\n    lan: false\n%b' '$1' | sudo tee /etc/per-app-routing/config.yaml >/dev/null; sudo chmod 600 /etc/per-app-routing/config.yaml"; }
 applyc() { S 'sudo /usr/local/bin/pa apply >/tmp/apply.out 2>&1; echo $? >/tmp/apply.code'; echo "  apply: код $(S 'cat /tmp/apply.code'); $(S 'tail -n 4 /tmp/apply.out | tr "\n" "|"')" >&2; S 'cat /tmp/apply.code'; }
@@ -49,15 +51,17 @@ cfg '    apps: [paapp, paauto]\n'
 login
 
 echo "== 1. до apply: приложение идёт обычным путём"
-kde_run paapp ONE; ok "paapp из лаунчера KDE: обычный адрес" "$ADDR" "$PLAIN_IP"
+kde_run paapp ONE; ok "paapp из лаунчера KDE (сеанс Plasma 5.27): обычный адрес" "$ADDR" "$PLAIN_IP"
+ok "файла режима службы KDE нет" "$(S "sudo test -e $ENVF && echo есть || echo нет")" нет
 
 echo "== 2. apply: drop-in после юнита slice, приложение, сосед по исполняемому файлу и автозапуск через выход"
 ok "код apply" "$(applyc | tail -1)" 0
+ok "подсказка «выйдите из сеанса и войдите снова» (в окружении менеджера переменной ещё не было)" "$(S "grep -c 'выйдите из сеанса и войдите снова' /tmp/apply.out")" 1
 ok "файлов утилиты: по 4 каталога на paapp, на соседа patwo (тот же исполняемый файл) и на paauto" "$(files)" 12
-kde_run paapp ONE;  ok "KDE 5, режим службы (kioclient5): адрес выхода" "$ADDR" "$EXIT_IP"; ok "KDE 5, режим службы: процесс в slice группы" "$SL" vpn.slice
-kde_run patwo TWO;  ok "KDE 5, режим службы, ярлык соседа patwo: адрес выхода" "$ADDR" "$EXIT_IP"
-kde_run paapp ONE SCOPE; echo "  факт: KDE 5, режим scope: slice процесса через 1.5 с: $SL (процесс рождается до переноса в scope)"
-open_item "KDE 5, режим scope, группа открыта: первый ответ оракула - адрес выхода" "$ADDR" "$EXIT_IP"
+ok "файл режима службы KDE: маркер и KDE_APPLICATIONS_AS_SERVICE=1" "$(S "sudo sh -c \"head -c 19 $ENVF; sed -n 2p $ENVF\"" | tr '\n' '|')" "# per-app-routing: KDE_APPLICATIONS_AS_SERVICE=1|"
+kde_run paapp ONE;  ok "KDE 5, сеанс Plasma 5.27 (scope + переменные менеджера): адрес выхода с первого пакета" "$ADDR" "$EXIT_IP"; ok "KDE 5: процесс в slice группы" "$SL" vpn.slice
+kde_run patwo TWO;  ok "KDE 5, ярлык соседа patwo: адрес выхода" "$ADDR" "$EXIT_IP"
+kde_run paapp ONE SCOPE; echo "  факт: KDE 5, только KDE_APPLICATIONS_AS_SCOPE=1 (без переменной менеджера): первый ответ оракула $ADDR, slice процесса через 1.5 с: $SL (процесс рождается до переноса в scope)"
 ok "GNOME: app-gnome-paapp-N.scope: адрес выхода" "$(app_ip scope "$(newname app-gnome-paapp-).scope")" "$EXIT_IP"
 ok "flatpak: app-flatpak-paapp-N.scope: адрес выхода" "$(app_ip scope "$(newname app-flatpak-paapp-).scope")" "$EXIT_IP"
 ok "KDE 6: app-paapp@<uuid>.service: адрес выхода" "$(app_ip service "app-paapp@$(S 'cat /proc/sys/kernel/random/uuid').service")" "$EXIT_IP"
@@ -75,6 +79,7 @@ wait_exit; ok "после подъёма выхода приложение сн�
 
 echo "== 4. выход и вход пользователя: drop-in на диске, группу открывает хук входа"
 logout; wait_user inactive; login
+ok "после входа в окружении менеджера KDE_APPLICATIONS_AS_SERVICE=1 (environment.d прочитан при старте менеджера)" "$(S "$PU systemctl --user show-environment | grep -cx KDE_APPLICATIONS_AS_SERVICE=1")" 1
 wait_slice; ok "slice группы запущен после входа" "$(slice_state)" active
 wait_exit; ok "после повторного входа приложение идёт через выход" "$ADDR" "$EXIT_IP"
 
@@ -83,10 +88,9 @@ logout; wait_user inactive; S 'sudo mv /usr/local/bin/pa /usr/local/bin/pa.off'
 login; sleep 8
 ok "менеджер пользователя запущен (вход не заблокирован)" "$(S 'systemctl is-active user@1001.service')" active
 ok "флагов открытых групп нет, slice группы не запущен" "$(S 'ls /run/per-app-routing/open/1001 2>/dev/null | wc -l') $(slice_state)" "0 inactive"
-kde_run paapp ONE; ok "paapp из лаунчера KDE 5 (режим службы) при закрытой группе: запуск отклонён, ответа нет" "$RC $ADDR" "1 нет ответа"
+kde_run paapp ONE; ok "paapp из лаунчера KDE 5 (сеанс Plasma 5.27) при закрытой группе: запуск отклонён, ответа нет" "$RC $ADDR" "1 нет ответа"
 ok "процесса приложения нет" "$(kde_slice ONE)" ""
-kde_run paapp ONE SCOPE; echo "  факт: KDE 5, режим scope при закрытой группе: slice процесса: $SL"
-open_item "KDE 5, режим scope, группа закрыта: запуск отклонён, ответа нет" "$RC $ADDR" "1 нет ответа"
+kde_run paapp ONE SCOPE; echo "  факт: KDE 5, только KDE_APPLICATIONS_AS_SCOPE=1 при закрытой группе: код $RC, адрес $ADDR, slice процесса: $SL"
 ok "GNOME-схема при закрытой группе не отвечает" "$(app_ip scope "$(newname app-gnome-paapp-).scope")" ""
 ok "контроль: чужое приложение запускается обычным путём" "$(app_ip scope "$(newname app-other-).scope")" "$PLAIN_IP"
 S 'sudo mv /usr/local/bin/pa.off /usr/local/bin/pa; sudo systemctl start per-app-routing-restore.service'
@@ -100,6 +104,7 @@ echo "== 7. приложение убрано из apps: файлы сняты, 
 cfg '    apps: [paauto]\n'
 ok "код apply" "$(applyc | tail -1)" 0
 ok "файлов утилиты: остались только 4 каталога paauto" "$(files)" 4
+ok "файл режима службы KDE остался: paauto ещё привязан" "$(S "sudo test -e $ENVF && echo есть || echo нет")" есть
 kde_run paapp ONE; ok "paapp: обычный адрес" "$ADDR" "$PLAIN_IP"; ok "paapp: процесс в app.slice" "$SL" app.slice
 
 echo "== 8. группа убрана: файлов нет"
@@ -108,6 +113,7 @@ ok "набор записан снова" "$(files)" 8
 S 'printf "groups: {}\n" | sudo tee /etc/per-app-routing/config.yaml >/dev/null'
 ok "код apply" "$(applyc | tail -1)" 0
 ok "файлов утилиты нет" "$(files)" 0
+ok "файл режима службы KDE снят" "$(S "sudo test -e $ENVF && echo есть || echo нет")" нет
 kde_run paapp ONE; ok "paapp: обычный адрес, app.slice" "$ADDR $SL" "$PLAIN_IP app.slice"
 
 echo "== 9. ярлыки побайтно прежние"
@@ -117,6 +123,4 @@ logout
 echo "== откат стенда"
 rollback
 if [ "$FAIL" != 0 ]; then echo "== ИТОГ: есть расхождения"; exit 1; fi
-[ "$OPEN" = 0 ] && { echo "== ИТОГ: все проверки пройдены"; exit 0; }
-echo "== ИТОГ: проверки пройдены, но есть ОТКРЫТЫЕ пункты (режим scope KDE 5): приёмка не выдаётся до решения владельца продукта"
-exit 2
+echo "== ИТОГ: все проверки пройдены"

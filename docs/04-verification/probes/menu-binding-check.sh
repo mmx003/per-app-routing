@@ -81,6 +81,9 @@ unit_prop() { asu systemctl --user show -p "$2" --value "$1" 2>&1 | head -1; }
 in_group() { case "$(unit_prop "$1" ControlGroup)" in */probe.slice/*) echo да ;; *) echo нет ;; esac; }
 in_app_slice() { case "$(unit_prop "$1" ControlGroup)" in */app.slice/*) echo да ;; *) echo нет ;; esac; }
 ino() { stat -c %i "$DROP/${DIRS[0]}/$CONF" 2>/dev/null; }
+ENVD=$H/.config/environment.d; ENVF=$ENVD/$CONF
+env_state() { echo "$(head -c 19 "$ENVF" 2>/dev/null)|$(sed -n 2p "$ENVF" 2>/dev/null)|$(stat -c '%u:%a' "$ENVD" "$ENVF" 2>/dev/null | tr '\n' ' ')"; }
+ENV_OK="# per-app-routing: |KDE_APPLICATIONS_AS_SERVICE=1|$TUID:700 $TUID:644 "
 # try_unit <имя юнита> <тип: scope|service>: код systemd-run и число запущенных процессов sleep 4321 (после попытки запуска)
 try_unit() {
   local rc
@@ -97,6 +100,8 @@ ok "файлов утилиты: четыре каталога на прилож
 ok "каталоги 0700 и файлы 0644 с владельцем пользователя" "$(for d in "${ALL[@]}"; do stat -c '%u:%a' "$DROP/$d" "$DROP/$d/$CONF"; done | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 8 $TUID:644; 8 $TUID:700;"
 ok "предупреждение «закройте ... полностью»" "$(echo "$OUT" | grep -c "закройте $APPID полностью")" 1
 ok "запущенное до apply приложение осталось вне группы" "$(in_group "app-$ESC-77.scope")" нет
+ok "файл режима службы KDE: маркер, KDE_APPLICATIONS_AS_SERVICE=1, каталог 0700, файл 0644, владелец пользователя" "$(env_state)" "$ENV_OK"
+ok "подсказка «выйдите из сеанса и войдите снова» (в окружении менеджера переменной ещё нет)" "$(echo "$OUT" | grep -c 'выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами')" 1
 
 echo "== 2. новые запуски идут в slice группы по схемам имён KDE, GNOME, flatpak и службе (в том числе автозапуска)"
 scope_bg "app-$ESC-1.scope" 25;        ok "KDE 5: app-<id>-N.scope в slice группы" "$(in_group "app-$ESC-1.scope")" да
@@ -113,9 +118,10 @@ scope_bg "app-other-4.scope" 25;       ok "контроль: чужое прил
 ok "в группе работает slice, флаг открыт" "$(asu systemctl --user is-active probe.slice 2>&1 | head -1) $(ls "$FLAGS" 2>/dev/null | wc -l)" "active 1"
 
 echo "== 3. повторный apply ничего не меняет"
-I1=$(ino); OUT=$(PA apply 2>&1); echo "$OUT" | sed 's/^/    /'
+I1=$(ino); IE1=$(stat -c %i "$ENVF"); OUT=$(PA apply 2>&1); echo "$OUT" | sed 's/^/    /'
 ok "вывод" "$(echo "$OUT" | grep -c 'изменений нет')" 1
 ok "файл drop-in не переписан (inode тот же)" "$(ino)" "$I1"
+ok "файл режима службы KDE не переписан (inode тот же)" "$(stat -c %i "$ENVF")" "$IE1"
 
 echo "== 4. restore drop-in не восстанавливает и не снимает, apply возвращает"
 rm -f "$DROP/${DIRS[0]}/$CONF"
@@ -137,10 +143,15 @@ OUT=$(apply 2>&1); echo "$OUT" | sed 's/^/    /'
 ok "каталог чужого владельца: код 1 и сообщение" "$(echo "$OUT" | grep -c 'код apply: 1') $(echo "$OUT" | grep -c 'каталог drop-in чужого владельца')" "1 1"
 ok "каталог и файл в нём не тронуты, остальные семь на месте" "$(stat -c %u "$DROP/${DIRS[1]}") $(own_files)" "0 8"
 chown "$TU:$TU" "$DROP/${DIRS[1]}"
+rm -f "$ENVF"; printf 'FOO=bar\n' > "$ENVF"
+OUT=$(apply 2>&1); echo "$OUT" | sed 's/^/    /'
+ok "чужой файл окружения: код 1, сообщение, файл не тронут" "$(echo "$OUT" | grep -c 'код apply: 1') $(echo "$OUT" | grep -c 'чужой файл, не тронут: режим службы KDE не включён') $(cat "$ENVF")" "1 1 FOO=bar"
+rm -f "$ENVF"; apply >/dev/null 2>&1; ok "после снятия чужого файла окружения наш на месте" "$(env_state)" "$ENV_OK"
 
 echo "== 6. группа закрыта (хук восстановления при входе упал): юнит с именем схемы не стартует, процесса нет"
 mv "$WR" "$WR.real"; printf '#!/bin/sh\nexit 1\n' > "$WR"; chmod 755 "$WR"
 systemctl restart "user@$TUID.service"; sleep 1
+ok "после перезапуска менеджера KDE_APPLICATIONS_AS_SERVICE=1 в его окружении (environment.d прочитан)" "$(asu systemctl --user show-environment | grep -c '^KDE_APPLICATIONS_AS_SERVICE=1$')" 1
 ok "менеджер пользователя запущен (вход не заблокирован)" "$(systemctl is-active "user@$TUID.service")" active
 ok "флагов открытых групп нет, slice группы не запущен" "$(ls "$FLAGS" 2>/dev/null | wc -l) $(asu systemctl --user is-active probe.slice 2>&1 | head -1)" "0 inactive"
 ok "GNOME: app-gnome-<id>-N.scope не стартует" "$(try_unit "app-gnome-$ESC-11.scope" scope)" "процессов 0"
@@ -160,16 +171,18 @@ cfg_apps ""
 OUT=$(apply 2>&1); echo "$OUT" | sed 's/^/    /'
 ok "код apply" "$(echo "$OUT" | grep -c 'код apply: 0')" 1
 ok "файлов нет, каталогов нет" "$(own_files) $(dirs_left)" "0 0"
+ok "файл режима службы KDE и его каталог сняты вместе с последней привязкой" "$([ -e "$ENVF" ] && echo есть || echo нет) $([ -e "$ENVD" ] && echo есть || echo нет)" "нет нет"
 scope_bg "app-$ESC-5.scope" 15; ok "новый запуск вне группы" "$(in_group "app-$ESC-5.scope")" нет
 ok "новый запуск в app.slice" "$(in_app_slice "app-$ESC-5.scope")" да
 ok "slice группы остался (группа в конфиге)" "$(asu systemctl --user is-active probe.slice 2>&1 | head -1)" active
 
 echo "== 8. группа убрана из конфига: drop-in снимаются вместе с группой"
-cfg_apps "    apps: [$APPID]\n"; apply >/dev/null 2>&1; ok "набор записан снова" "$(own_files)" 8
+cfg_apps "    apps: [$APPID]\n"; apply >/dev/null 2>&1; ok "набор записан снова" "$(own_files) $(env_state)" "8 $ENV_OK"
 printf 'groups: {}\n' > "$CFG"; chmod 600 "$CFG"
 OUT=$(apply 2>&1); echo "$OUT" | sed 's/^/    /'
 ok "код apply" "$(echo "$OUT" | grep -c 'код apply: 0')" 1
 ok "файлов нет, каталогов нет" "$(own_files) $(dirs_left)" "0 0"
+ok "файл режима службы KDE снят" "$([ -e "$ENVF" ] && echo есть || echo нет)" нет
 ok "юнит slice группы снят" "$([ -e "$UNIT" ] && echo есть || echo нет)" нет
 ok "ip rule с меткой сняты" "$(T ip rule show | grep -c fwmark)" 0
 

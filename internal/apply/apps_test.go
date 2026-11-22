@@ -71,6 +71,10 @@ func TestAppsWrittenAfterSliceUnitAndBeforeSingleReload(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("перечитываний до включения юнита %d, want 1: %v", n, f.log)
 	}
+	// Всего за первый apply - ровно два: одно до Enable и одно внутри него (как у настоящего Client.Enable); лишнее после Enable ловится здесь.
+	if total := f.count("Reload 1000"); total != 2 {
+		t.Fatalf("перечитываний за apply %d, want 2: %v", total, f.log)
+	}
 }
 
 func TestAppsSecondRunChangesNothingAndDoesNotReload(t *testing.T) {
@@ -515,6 +519,32 @@ func TestAppsFormerOwnerKeepsFilesWhileNewOwnerGroupIsDown(t *testing.T) {
 	}
 }
 
+// Прежний владелец обойдён проходом units, потому что у него остаётся своя группа с apps: его файлы прежней группы остаются до sweepRest, где известно, снимется ли его юнит slice.
+func TestAppsFormerOwnerWalkedByUnitsKeepsFormerGroupFilesWhileNewOwnerIsDown(t *testing.T) {
+	before := "groups:\n  g:\n    user: alice\n    exit: Office\n    apps: [discord]\n  own:\n    user: alice\n    exit: Home\n    apps: [mine]\n"
+	after := "groups:\n  g:\n    user: bob\n    exit: Office\n    apps: [discord]\n  own:\n    user: alice\n    exit: Home\n    apps: [mine]\n"
+	e := newEnv(t, before)
+	mustCode(t, e, 0)
+	f := e.f
+	e.f.running[1001] = false
+	e.setConfig(after)
+	mustCode(t, e, CodePartial)
+	if len(f.dropDirs(1000)) != 8 || f.idx("RemoveDropIn") >= 0 {
+		t.Fatalf("файлы прежней группы сняты в проходе units при упавшем новом владельце: %v", f.log)
+	}
+	if !f.units[uk(1000, "g")] || len(stateGroups(t, e)["g"].Former) != 1 {
+		t.Fatalf("юнит прежнего владельца снят: %v", f.log)
+	}
+	f.running[1001] = true
+	mustCode(t, e, 0)
+	if len(f.dropDirs(1000)) != 4 || len(f.dropDirs(1001)) != 4 || f.units[uk(1000, "g")] {
+		t.Fatalf("после подъёма менеджера: alice %v, bob %v, юнит %v", f.dropDirs(1000), f.dropDirs(1001), f.units[uk(1000, "g")])
+	}
+	if f.last("RemoveDropIn uid=1000") > f.idx("RemoveUnit g uid=1000") {
+		t.Fatalf("файлы сняты позже юнита: %v", f.log)
+	}
+}
+
 func TestAppsFormerOwnerKeepsFilesWhenMarksNotLoaded(t *testing.T) {
 	e := newEnv(t, boundCfg("[discord]"))
 	mustCode(t, e, 0)
@@ -568,6 +598,39 @@ func TestAppsMoveBetweenGroupsWhileNewGroupProtectedDefersOldGroupRemoval(t *tes
 			}
 			if _, ok := stateGroups(t, e)["a"]; ok || len(f.dropDirs(1000)) != 4 {
 				t.Fatalf("группа a не снята после повтора: %v", f.log)
+			}
+		})
+	}
+}
+
+// Файл в доме пользователя записан им самим: имя чужой группы в Slice= не откладывает её снятие.
+func TestAppsForeignGroupInUsersFileDoesNotDeferThatGroupRemoval(t *testing.T) {
+	const both = "groups:\n  vpn:\n    user: alice\n    exit: Home\n    apps: [x]\n  vb:\n    user: bob\n    exit: Office\n"
+	const onlyAlice = "groups:\n  vpn:\n    user: alice\n    exit: Home\n    apps: [x]\n"
+	const noApps = "groups:\n  vpn:\n    user: alice\n    exit: Home\n"
+	cases := map[string]struct {
+		cfg   string
+		tweak func(*fake)
+		msg   string
+	}{
+		"владелец вышел из сеанса": {onlyAlice, func(f *fake) { f.running[1000] = false }, "которой пользователь не владеет"},
+		"своя группа удержана":     {onlyAlice, func(f *fake) { f.exits["Home"] = nm.Exit{Err: errors.New("нет ответа")} }, "которой пользователь не владеет"},
+		"снять файл не вышло":      {noApps, func(f *fake) { f.fail["RemoveDropIn"] = errors.New("диск") }, "диск"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, both)
+			mustCode(t, e, 0)
+			f := e.f
+			f.dropins[dk(1000, "app-x-.scope.d")] = appbind.Content("vb", "Scope")
+			e.setConfig(c.cfg)
+			c.tweak(f)
+			mustCode(t, e, CodePartial)
+			if _, ok := stateGroups(t, e)["vb"]; ok || f.idx("RuleDel") < 0 || f.units[uk(1001, "vb")] {
+				t.Fatalf("группа bob не снята в том же apply: %v; stderr %s", f.log, e.stderr.String())
+			}
+			if strings.Contains(e.stderr.String(), "снятие группы vb отложено") || !strings.Contains(e.stderr.String(), c.msg) {
+				t.Fatalf("stderr %s", e.stderr.String())
 			}
 		})
 	}

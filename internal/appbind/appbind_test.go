@@ -204,3 +204,14 @@ func TestComputeIsOrderIndependent(t *testing.T) {
 		t.Fatalf("%+v != %+v", one, two)
 	}
 }
+
+func TestEnvContentIsMarkedAndServiceModeSet(t *testing.T) {
+	data := string(EnvContent())
+	if !ServiceModeSet([]string{"A=b", "KDE_APPLICATIONS_AS_SERVICE=1"}) || ServiceModeSet([]string{"KDE_APPLICATIONS_AS_SERVICE=0", "KDE_APPLICATIONS_AS_SCOPE=1"}) {
+		t.Fatal("ServiceModeSet ошибается")
+	}
+	first, rest, _ := strings.Cut(data, "\n")
+	if !strings.HasPrefix(first, "# per-app-routing: ") || rest != "KDE_APPLICATIONS_AS_SERVICE=1\n" {
+		t.Fatalf("содержимое %q", data)
+	}
+}

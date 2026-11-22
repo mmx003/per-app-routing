@@ -295,13 +295,21 @@ func (m *Client) Units(ctx context.Context, prefixes []UnitPrefix) ([]UnitSlice,
 	if err != nil {
 		return nil, err
 	}
+	return withSlices(ctx, matchUnits(units, prefixes), m.cgroupSlice)
+}
+
+// withSlices читает slice каждого юнита; юнит с пустым путём cgroup завершился между перечнем и чтением (systemd отдаёт заглушку not-found с пустым ControlGroup) - его в списке нет.
+func withSlices(ctx context.Context, units []UnitSlice, slice func(ctx context.Context, unit, typ string) (string, error)) ([]UnitSlice, error) {
 	var out []UnitSlice
-	for _, u := range matchUnits(units, prefixes) {
-		slice, err := m.cgroupSlice(ctx, u.Name, u.Prefix.Type)
+	for _, u := range units {
+		s, err := slice(ctx, u.Name, u.Prefix.Type)
 		if err != nil {
 			return nil, err
 		}
-		u.Slice = slice
+		if s == "" {
+			continue
+		}
+		u.Slice = s
 		out = append(out, u)
 	}
 	return out, nil

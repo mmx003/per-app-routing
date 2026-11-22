@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -107,6 +108,22 @@ func UnitPrefix(dir string) (prefix, typ string) {
 	default:
 		return strings.TrimSuffix(name, ".scope"), "scope"
 	}
+}
+
+// EnvFile - имя файла утилиты в ~/.config/environment.d: режим службы KDE.
+const EnvFile = "90-per-app-routing.conf"
+
+// KDEServiceMode - строка окружения, с которой KIO запускает приложения службой app-<id>@<uuid>.service: процесс рождается внутри юнита, и drop-in действует с первого пакета (в режиме scope процесс рождается до scope).
+const KDEServiceMode = "KDE_APPLICATIONS_AS_SERVICE=1"
+
+// EnvContent - файл окружения менеджера пользователя: маркер утилиты первой строкой.
+func EnvContent() []byte {
+	return []byte(marker.Prefix + "режим службы KDE для привязанных приложений; файл ведёт утилита\n" + KDEServiceMode + "\n")
+}
+
+// ServiceModeSet - окружение менеджера уже содержит режим службы KDE.
+func ServiceModeSet(env []string) bool {
+	return slices.Contains(env, KDEServiceMode)
 }
 
 const sliceKey = "Slice="

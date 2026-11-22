@@ -1,7 +1,6 @@
 package userunit
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -77,20 +76,7 @@ func WriteDropIn(home string, uid, gid uint32, dir string, data []byte) (changed
 		return false, err
 	}
 	defer func() { _ = unix.Close(dirfd) }()
-	cur, err := readUnit(dirfd, appbind.File)
-	if err != nil {
-		return false, err
-	}
-	if cur != nil && bytes.Equal(cur, data) {
-		return false, nil
-	}
-	if cur != nil && !marker.IsOwn(cur) {
-		return false, fmt.Errorf("%s/%s: %w", dir, appbind.File, ErrForeign)
-	}
-	if err := writeFile(dirfd, appbind.File, data, uid, gid); err != nil {
-		return false, err
-	}
-	return true, unix.Fsync(dirfd)
+	return putOwned(dirfd, dir, appbind.File, data, uid, gid)
 }
 
 // RemoveDropIn удаляет файл drop-in утилиты и каталог, если он опустел; файл без маркера - ErrForeign; removed - файл снят.
@@ -114,24 +100,14 @@ func RemoveDropIn(home string, uid uint32, dir string) (removed bool, err error)
 		return false, err
 	}
 	defer func() { _ = unix.Close(dirfd) }()
-	cur, err := readUnit(dirfd, appbind.File)
-	if err != nil || cur == nil {
+	removed, err = unlinkOwn(dirfd, dir, appbind.File)
+	if !removed {
 		return false, err
 	}
-	if !marker.IsOwn(cur) {
-		return false, fmt.Errorf("%s/%s: %w", dir, appbind.File, ErrForeign)
-	}
-	if err := unix.Unlinkat(dirfd, appbind.File, 0); err != nil {
-		return false, fmt.Errorf("удаление %s/%s: %w", dir, appbind.File, err)
-	}
-	if err := unix.Fsync(dirfd); err != nil {
+	if err != nil {
 		return true, err
 	}
-	// Каталог с чужими файлами (50-oom.conf) не пуст: rmdir откажет, это не ошибка.
-	if err := unix.Unlinkat(unitfd, dir, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) {
-		return true, fmt.Errorf("удаление каталога %s: %w", dir, err)
-	}
-	return true, unix.Fsync(unitfd)
+	return true, rmdirIfEmpty(unitfd, dir)
 }
 
 // ListDropIns перечисляет каталоги *.scope.d и *.service.d пользователя с файлом drop-in утилиты; каталог без этого файла пропускается, симлинк и чужой владелец - запись с Err.
