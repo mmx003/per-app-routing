@@ -11,12 +11,13 @@ import (
 	"time"
 
 	"per-app-routing/internal/apply"
+	"per-app-routing/internal/grouprun"
 	"per-app-routing/internal/nm"
 )
 
 var version = "dev"
 
-const usage = "использование: pa version | pa apply (от root: sudo pa apply) | pa restore [--uid N | --close --uid N | --trigger ДЕЙСТВИЕ] (вызывают systemd и NetworkManager)"
+const usage = "использование: pa version | pa run ГРУППА -- КОМАНДА [АРГУМЕНТЫ…] (от обычного пользователя) | pa apply (от root: sudo pa apply) | pa restore [--uid N | --close --uid N | --trigger ДЕЙСТВИЕ] (вызывают systemd и NetworkManager)"
 
 // Сроки запусков из хуков: восстановление укладывается в TimeoutStartSec user@ (90 с), хук NetworkManager не держит его очередь.
 const (
@@ -26,6 +27,7 @@ const (
 
 // commands - исполнители подкоманд; тесты подставляют свои.
 type commands struct {
+	run     func(ctx context.Context, args []string) int
 	apply   func(ctx context.Context) int
 	restore func(ctx context.Context, mode apply.Mode) int
 	close   func(uid uint32) int
@@ -35,6 +37,7 @@ type commands struct {
 func live() commands {
 	deps := func() apply.Deps { return apply.Live(nm.Live{}) }
 	return commands{
+		run:   func(ctx context.Context, args []string) int { return grouprun.Run(ctx, grouprun.Live(), args) },
 		apply: func(ctx context.Context) int { return apply.Run(ctx, deps(), apply.DefaultPaths(), apply.Mode{}) },
 		restore: func(ctx context.Context, mode apply.Mode) int {
 			ctx, cancel := context.WithTimeout(ctx, restoreTimeout)
@@ -55,6 +58,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer, c commands) int {
+	if len(args) > 0 && args[0] == "run" {
+		return c.run(context.Background(), args[1:])
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "version":

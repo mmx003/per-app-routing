@@ -428,3 +428,25 @@ func TestSaveMemoryFailsWhenDirectoryCannotBeCreated(t *testing.T) {
 		t.Fatal("запись под файлом удалась")
 	}
 }
+
+func TestSetCoversAndMatchForOneUnit(t *testing.T) {
+	set := NewSet([]userunit.DropIn{own("app-foo-.scope.d", "vpn"), own("app-foo@.service.d", "vpn"), own("app-other-.scope.d", "other")}, []string{"vpn"})
+	if !set.Covers("app-foo-1.scope") || !set.Covers("app-foo@x.service") || set.Covers("app-bar-1.scope") || set.Covers("dbus.service.d") || set.Covers("app-foo-1.slice") {
+		t.Fatalf("Covers: %+v", set)
+	}
+	if set.Covers("app-other-1.scope") {
+		t.Fatal("каталог чужой группы не входит в набор группы запуска")
+	}
+	d, ok := set.Match("app-newl-foo-1.scope")
+	if !ok || d.ID != "foo" || d.Prefix != "app-newl-foo-.scope" || d.Group != "vpn" {
+		t.Fatalf("Match: %+v, %v", d, ok)
+	}
+	if d, ok := set.Match("x-foo.scope"); !ok || d.Prefix != "" || d.ID != "foo" {
+		t.Fatalf("id в конце имени: префикс не выводится, id назван: %+v, %v", d, ok)
+	}
+	for _, name := range []string{"app-vfoo-1.scope", "app-bar-1.scope", "app-foo-1.slice", "foo", "app-other-1.scope"} {
+		if d, ok := set.Match(name); ok {
+			t.Errorf("%s: найден %+v", name, d)
+		}
+	}
+}

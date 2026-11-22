@@ -435,3 +435,19 @@ func TestPrefixesSameOfTwoUsersAndAppsVersusPrefixesAreAllowed(t *testing.T) {
 		t.Fatal(errs)
 	}
 }
+
+func TestCheckGroupName(t *testing.T) {
+	for _, ok := range []string{"vpn", "g_1", "a", strings.Repeat("x", 32)} {
+		if err := CheckGroupName(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for name, want := range map[string]string{
+		"": "нужны строчные", "Vpn": "нужны строчные", "a-b": "нужны строчные", strings.Repeat("x", 33): "нужны строчные",
+		"app": "зарезервировано", "user": "зарезервировано", "init": "зарезервировано",
+	} {
+		if err := CheckGroupName(name); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v, want %q", name, err, want)
+		}
+	}
+}

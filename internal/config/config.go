@@ -253,13 +253,21 @@ func (p *parser) top(root *yaml.Node) {
 	p.shared(p.prefs, "префикс %q уже указан у группы %s того же пользователя (строка %d)")
 }
 
+// CheckGroupName проверяет имя группы: единственное правило имени и для конфига, и для pa run.
+func CheckGroupName(name string) error {
+	switch {
+	case !nameRe.MatchString(name):
+		return fmt.Errorf("имя группы %q: нужны строчные латинские буквы, цифры и _, не больше 32 (дефис делает slice вложенным)", name)
+	case reserved[name]:
+		return fmt.Errorf("имя группы %q зарезервировано systemd", name)
+	}
+	return nil
+}
+
 func (p *parser) group(key, val *yaml.Node) {
 	g := Group{Name: key.Value, LAN: true, Strict: true, Line: key.Line}
-	switch {
-	case !nameRe.MatchString(g.Name):
-		p.errf(key, "имя группы %q: нужны строчные латинские буквы, цифры и _, не больше 32 (дефис делает slice вложенным)", g.Name)
-	case reserved[g.Name]:
-		p.errf(key, "имя группы %q зарезервировано systemd", g.Name)
+	if err := CheckGroupName(g.Name); err != nil {
+		p.errf(key, "%s", err)
 	}
 	var haveUser, haveExit bool
 	var userNode *yaml.Node

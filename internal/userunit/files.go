@@ -232,6 +232,33 @@ func CheckSlice(home string, uid uint32, group string) (present bool, err error)
 	return true, nil
 }
 
+// ListSlices перечисляет группы пользователя по файлам юнитов slice утилиты (*.slice с меткой) в ~/.config/systemd/user; симлинк, чужой и нечитаемый файл пропускаются: это не группы утилиты.
+func ListSlices(home string, uid uint32) ([]string, error) {
+	dirfd, err := openUnitDir(home, uid, 0, false)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unix.Close(dirfd) }()
+	ents, err := readDirSorted(dirfd)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		group, ok := strings.CutSuffix(e.Name(), ".slice")
+		if !ok || group == "" {
+			continue
+		}
+		if cur, err := readUnit(dirfd, e.Name()); err == nil && cur != nil && marker.IsOwn(cur) {
+			out = append(out, group)
+		}
+	}
+	return out, nil
+}
+
 // RemoveSlice удаляет файл юнита slice группы и симлинк на него в default.target.wants (Disable у юнита без файла не работает); чужой файл - ErrForeign; removed - что-то снято.
 func RemoveSlice(home string, uid uint32, group string) (removed bool, err error) {
 	dirfd, err := openUnitDir(home, uid, 0, false)

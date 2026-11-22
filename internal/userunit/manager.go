@@ -16,6 +16,8 @@ import (
 	sd "github.com/coreos/go-systemd/v22/dbus"
 	godbus "github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
+
+	"per-app-routing/internal/appbind"
 )
 
 // ErrNotRunning - менеджер пользователя не запущен: пользователь не вошёл.
@@ -387,6 +389,14 @@ func matchUnits(units []sd.UnitStatus, prefixes []UnitPrefix) []UnitSlice {
 }
 
 func (m *Client) cgroupSlice(ctx context.Context, unit, typ string) (string, error) {
+	cg, err := m.controlGroup(ctx, unit, typ)
+	if err != nil {
+		return "", err
+	}
+	return sliceOfCgroup(cg), nil
+}
+
+func (m *Client) controlGroup(ctx context.Context, unit, typ string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
 	prop, err := m.c.GetUnitTypePropertyContext(ctx, unit, strings.ToUpper(typ[:1])+typ[1:], "ControlGroup")
@@ -394,7 +404,32 @@ func (m *Client) cgroupSlice(ctx context.Context, unit, typ string) (string, err
 		return "", fmt.Errorf("юнит %s: %w", unit, err)
 	}
 	cg, _ := prop.Value.Value().(string)
-	return sliceOfCgroup(cg), nil
+	return cg, nil
+}
+
+// ControlGroup - путь cgroup юнита scope или service от корня иерархии (свойство ControlGroup); пустой - юнит не запущен.
+func (m *Client) ControlGroup(ctx context.Context, unit string) (string, error) {
+	_, typ := appbind.UnitBase(unit)
+	if typ == "" {
+		return "", fmt.Errorf("юнит %s: не scope и не service", unit)
+	}
+	return m.controlGroup(ctx, unit, typ)
+}
+
+// LoadInfo - как менеджер загрузил юнит: LoadState и файл, из которого (FragmentPath).
+type LoadInfo struct{ LoadState, Fragment string }
+
+// LoadInfo читает у менеджера LoadState и FragmentPath юнита; юнита нет - LoadState not-found.
+func (m *Client) LoadInfo(ctx context.Context, unit string) (LoadInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	props, err := m.c.GetUnitPropertiesContext(ctx, unit)
+	if err != nil {
+		return LoadInfo{}, err
+	}
+	state, _ := props["LoadState"].(string)
+	frag, _ := props["FragmentPath"].(string)
+	return LoadInfo{LoadState: state, Fragment: frag}, nil
 }
 
 // sliceOfCgroup - имя slice из пути cgroup юнита (.../app.slice/app-x.scope -> app.slice); пустой путь - пустое имя.

@@ -201,11 +201,10 @@ func Find(set Set, units []Unit, groups []string) []Dropout {
 		if InGroup(u.Top, groups) {
 			continue
 		}
-		base, typ := appbind.UnitBase(u.Name)
-		if typ == "" || Covered(set.dirs, base, typ) {
+		if set.Covers(u.Name) {
 			continue
 		}
-		if d, ok := set.match(u.Name, base, typ); ok {
+		if d, ok := set.Match(u.Name); ok {
 			out = append(out, d)
 		}
 	}
@@ -218,7 +217,18 @@ func Find(set Set, units []Unit, groups []string) []Dropout {
 	return out
 }
 
-func (s Set) match(name, base, typ string) (Dropout, bool) {
+// Covers - имя юнита накрыто каталогом drop-in набора (Covered).
+func (s Set) Covers(name string) bool {
+	base, typ := appbind.UnitBase(name)
+	return typ != "" && Covered(s.dirs, base, typ)
+}
+
+// Match - первый id набора, который имя юнита содержит целым компонентом, и готовый префикс (пустой - вывести его нельзя, Derive); ok=false - id набора в имени нет или это не scope и не service.
+func (s Set) Match(name string) (Dropout, bool) {
+	base, typ := appbind.UnitBase(name)
+	if typ == "" {
+		return Dropout{}, false
+	}
 	var d Dropout
 	for _, x := range s.ids {
 		ends := appbind.ComponentEnds(base, x.id)

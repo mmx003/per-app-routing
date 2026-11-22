@@ -120,17 +120,10 @@ func ListDropIns(home string, uid uint32) ([]DropIn, error) {
 		return nil, err
 	}
 	defer func() { _ = unix.Close(unitfd) }()
-	dup, err := unix.Dup(unitfd)
+	ents, err := readDirSorted(unitfd)
 	if err != nil {
 		return nil, err
 	}
-	d := os.NewFile(uintptr(dup), "user") // #nosec G115 -- дескриптор из dup
-	ents, err := d.ReadDir(-1)
-	_ = d.Close()
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	var out []DropIn
 	for _, e := range ents {
 		name := e.Name()
@@ -143,6 +136,22 @@ func ListDropIns(home string, uid uint32) ([]DropIn, error) {
 		}
 	}
 	return out, nil
+}
+
+// readDirSorted читает каталог по открытому дескриптору (его копии: ReadDir закрывает свою) и сортирует записи по имени.
+func readDirSorted(dirfd int) ([]os.DirEntry, error) {
+	dup, err := unix.Dup(dirfd)
+	if err != nil {
+		return nil, err
+	}
+	d := os.NewFile(uintptr(dup), "user") // #nosec G115 -- дескриптор из dup
+	ents, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
+	return ents, nil
 }
 
 func listOne(unitfd int, dir string, uid uint32) (DropIn, bool) {
