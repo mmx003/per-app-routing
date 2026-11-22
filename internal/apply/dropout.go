@@ -23,8 +23,14 @@ const (
 	noPrefixNote = "префикс не выводится, сообщите о схеме"
 )
 
-// notifyLimit - срок уведомлений одного пользователя: молчащий менеджер одного не отнимает срок у следующего; переменная - ради теста.
-var notifyLimit = 10 * time.Second
+// NotifyBlockLimit - срок всего блока уведомлений прохода на всех пользователей: блок идёт до блокировки состояния под общим сроком restore, и вместе с LockWaitLimit ему нужен запас на сверку сети (cmd/pa: restoreTimeout).
+const NotifyBlockLimit = 20 * time.Second
+
+// notifyLimit - срок уведомлений одного пользователя: молчащий менеджер одного не отнимает у следующего больше этого срока; notifyBlockLimit - потолок на всех вместе; переменные - ради теста.
+var (
+	notifyLimit      = 10 * time.Second
+	notifyBlockLimit = NotifyBlockLimit
+)
 
 // dropFinding - выпавший юнит с пользователем его группы.
 type dropFinding struct {
@@ -216,12 +222,14 @@ func notifyArgv(n notification) []string {
 		"susssasa{sv}i", "per-app-routing", "0", "", n.title, n.body, "0", "0", "-1"}
 }
 
-// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя, не больше maxNotify за проход; срок notifyLimit у каждого пользователя свой; сбой - строка журнала с причиной, юнит остаётся названным.
+// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя, не больше maxNotify за проход; срок notifyLimit у каждого пользователя свой, но весь блок не дольше notifyBlockLimit - остальное отведено ожиданию блокировки и сверке сети под общим сроком restore; сбой - строка журнала с причиной, юнит остаётся названным.
 func (d Deps) notifyDropouts(ctx context.Context, shown []dropFinding) {
 	list := notificationsFor(shown)
 	if len(list) == 0 {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, notifyBlockLimit)
+	defer cancel()
 	for start := 0; start < len(list); {
 		end := start
 		for end < len(list) && list[end].uid == list[start].uid {
@@ -234,9 +242,13 @@ func (d Deps) notifyDropouts(ctx context.Context, shown []dropFinding) {
 
 // notifyUser - уведомления одного пользователя в пределах notifyLimit; first - номер первого в проходе, чтобы имена служб не повторялись.
 func (d Deps) notifyUser(ctx context.Context, list []notification, first int) {
+	user, uid := list[0].user, list[0].uid
+	if ctx.Err() != nil {
+		d.warn("уведомление пользователю %s не отправлено: срок блока уведомлений %s исчерпан", user, notifyBlockLimit)
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, notifyLimit)
 	defer cancel()
-	user, uid := list[0].user, list[0].uid
 	m, err := d.Managers.Dial(ctx, uid)
 	if err != nil {
 		d.warn("уведомление пользователю %s не отправлено: менеджер пользователя: %v", user, err)

@@ -408,6 +408,57 @@ func TestDropoutNotifyLimitIsPerUser(t *testing.T) {
 	}
 }
 
+// hangingUsersEnv - два пользователя с новыми выпавшими и молчащими менеджерами.
+func hangingUsersEnv(t *testing.T, limit, block time.Duration) *env {
+	t.Helper()
+	cfg := "groups:\n  a:\n    user: alice\n    exit: Office\n    apps: [code]\n  b:\n    user: bob\n    exit: Office\n    apps: [code]\n"
+	oldLimit, oldBlock := notifyLimit, notifyBlockLimit
+	notifyLimit, notifyBlockLimit = limit, block
+	t.Cleanup(func() { notifyLimit, notifyBlockLimit = oldLimit, oldBlock })
+	e := newEnv(t, cfg)
+	mustCode(t, e, 0)
+	for _, uid := range []uint32{1000, 1001} {
+		e.f.cgroupUnit(uid, dropUnit)
+		e.f.dialHangs[uid] = true
+	}
+	return e
+}
+
+// Блок уведомлений ограничен целиком: два молчащих менеджера не съедают 2×notifyLimit из общего срока restore, сверке сети и ожиданию блокировки остаётся срок.
+func TestDropoutNotifyBlockIsCapped(t *testing.T) {
+	e := hangingUsersEnv(t, 300*time.Millisecond, 350*time.Millisecond)
+	parent, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if code := e.deps().restoreDropouts(parent, e.paths); code != 0 {
+		t.Fatalf("код %d: %q", code, e.stderr.String())
+	}
+	if el := time.Since(start); el >= 550*time.Millisecond {
+		t.Fatalf("блок уведомлений шёл %s при потолке 350ms", el)
+	}
+	if parent.Err() != nil {
+		t.Fatalf("срок прохода истёк после блока уведомлений: %v", parent.Err())
+	}
+}
+
+// Срок блока исчерпан - следующему пользователю уведомление не шлётся, журнал называет причину; юнит остаётся названным.
+func TestDropoutNotifyBlockExhaustedSkipsNextUser(t *testing.T) {
+	e := hangingUsersEnv(t, 300*time.Millisecond, 50*time.Millisecond)
+	mustRestore(t, e, nil, 0)
+	out := e.stderr.String()
+	if !strings.Contains(out, "уведомление пользователю bob не отправлено: срок блока уведомлений") || strings.Contains(out, "bob не отправлено: менеджер") {
+		t.Fatalf("stderr %q", out)
+	}
+	if countLines(out, "запущено вне группы") != 2 {
+		t.Fatalf("выпавшие названы не оба: %q", out)
+	}
+	e.f.dialHangs = map[uint32]bool{}
+	mustRestore(t, e, nil, 0)
+	if len(e.f.transient) != 0 || e.stderr.Len() != 0 {
+		t.Fatalf("юниты после сбоя уведомления названы снова: %q", e.stderr.String())
+	}
+}
+
 // Без «--» busctl принимает срок «-1» за опцию (стенд: invalid option -- '1').
 func TestNotifyArgvEndsOptionsBeforeCommand(t *testing.T) {
 	argv := notifyArgv(notification{title: "заголовок", body: "тело"})

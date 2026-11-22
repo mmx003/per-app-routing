@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"per-app-routing/internal/apply"
 )
@@ -23,6 +24,13 @@ func (k *calls) commands() commands {
 		restore: func(_ context.Context, m apply.Mode) int { k.restore++; k.mode = m; return k.code },
 		close:   func(uid uint32) int { k.close++; k.uid = uid; return k.code },
 		trigger: func(_ context.Context, a string) int { k.trigger++; k.action = a; return k.code },
+	}
+}
+
+// Связывающий предел - общий срок restore: блок уведомлений, ожидание блокировки и сверка сети под одним контекстом; сверке сети остаётся не меньше 10 с.
+func TestRestoreTimeoutLeavesReserveForReconcile(t *testing.T) {
+	if reserve := restoreTimeout - apply.NotifyBlockLimit - apply.LockWaitLimit; reserve < 10*time.Second {
+		t.Fatalf("запас сверки сети %s: restoreTimeout %s, уведомления %s, блокировка %s", reserve, restoreTimeout, apply.NotifyBlockLimit, apply.LockWaitLimit)
 	}
 }
 

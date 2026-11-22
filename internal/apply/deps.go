@@ -223,7 +223,7 @@ func liveJournal() bool {
 	return journalStream(env, uint64(st.Dev), uint64(st.Ino)) // #nosec G115 -- dev и ino неотрицательны
 }
 
-// LockWaitLimit - сколько запуск из хука или таймера ждёт блокировку: вместе с остальным укладывается в 60 с, меньше TimeoutStartSec user@.
+// LockWaitLimit - сколько запуск из хука или таймера ждёт блокировку; связывающий предел - общий срок restore (60 с, cmd/pa restoreTimeout): блок уведомлений NotifyBlockLimit (20 с, идёт раньше) и это ожидание (30 с) оставляют сверке сети не меньше 10 с.
 const LockWaitLimit = 30 * time.Second
 
 type liveSystem struct{}
