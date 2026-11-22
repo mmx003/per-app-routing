@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,18 +36,9 @@ func isLink(err error) bool { return errors.Is(err, unix.ELOOP) || errors.Is(err
 
 // openUnitDir: дом открывается обычным путём (им распоряжается root) с проверкой владельца, дальше каждый компонент идёт через openat2 без симлинков.
 func openUnitDir(home string, uid, gid uint32, create bool) (int, error) {
-	fd, err := unix.Open(home, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	fd, err := safefs.OpenHome(home, uid)
 	if err != nil {
-		return -1, fmt.Errorf("домашний каталог %s: %w", home, err)
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
 		return -1, err
-	}
-	if st.Uid != uid {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("домашний каталог %s принадлежит uid %d, а не %d", home, st.Uid, uid)
 	}
 	for _, part := range unitDirParts {
 		next, err := openat2(fd, part, unix.O_DIRECTORY|unix.O_RDONLY, 0)
@@ -111,23 +101,12 @@ func readUnit(dirfd int, name string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	f := os.NewFile(uintptr(fd), name)
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
+	b, err := safefs.ReadRegular(fd, name, maxUnitFile)
+	// Не обычный файл и файл больше предела утилита не пишет: для неё это чужой файл.
+	if errors.Is(err, safefs.ErrNotRegular) || errors.Is(err, safefs.ErrTooBig) {
+		return nil, fmt.Errorf("%w: %w", ErrForeign, err)
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: %w", name, ErrForeign)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxUnitFile))
-	if err != nil {
-		return nil, err
-	}
-	if b == nil {
-		b = []byte{}
-	}
-	return b, nil
+	return b, err
 }
 
 // WriteSlice записывает юнит slice группы в каталог пользователя; содержимое совпало - файл не трогается (changed=false).

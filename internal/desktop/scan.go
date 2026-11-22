@@ -151,21 +151,12 @@ func (s *scanner) rel(d Dir, sub string) string {
 func (s *scanner) openHome() bool {
 	if !s.opened {
 		s.opened = true
-		fd, err := unix.Open(s.home, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err == nil {
-			var st unix.Stat_t
-			if err = unix.Fstat(fd, &st); err == nil && st.Uid != s.uid {
-				err = fmt.Errorf("принадлежит uid %d, а не %d", st.Uid, s.uid)
-			}
-			if err != nil {
-				_ = unix.Close(fd)
-			} else {
-				s.homefd = fd
-			}
-		}
+		fd, err := safefs.OpenHome(s.home, s.uid)
 		if err != nil {
-			s.homeErr = fmt.Errorf("домашний каталог %s: %w", s.home, err)
-			s.errs = append(s.errs, s.homeErr)
+			s.homeErr = err
+			s.errs = append(s.errs, err)
+		} else {
+			s.homefd = fd
 		}
 	}
 	return s.homefd >= 0

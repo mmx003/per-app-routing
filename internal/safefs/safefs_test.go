@@ -79,3 +79,19 @@ func TestOpenat2Beneath(t *testing.T) {
 		t.Fatalf("..: %v, want EXDEV", err)
 	}
 }
+
+func TestOpenHomeChecksOwner(t *testing.T) {
+	home := t.TempDir()
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса неотрицателен
+	fd, err := OpenHome(home, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Close(fd)
+	if _, err := OpenHome(home, uid+1); err == nil {
+		t.Fatal("дом чужого uid открыт")
+	}
+	if _, err := OpenHome(filepath.Join(home, "нет"), uid); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("нет каталога: %v", err)
+	}
+}

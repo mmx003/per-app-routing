@@ -23,11 +23,18 @@ var (
 	snapRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
-// ValidID проверяет id приложения из конфига: имя ярлыка без .desktop, ASCII, и имя самого длинного каталога набора после экранирования умещается в 255 байт.
+// Reserved - id, чей каталог drop-in systemd применяет ко всем юнитам схемы, а не к одному приложению: app-gnome-.scope.d накрывает каждый app-gnome-<любой id>-<pid>.scope, app-flatpak-.scope.d - каждый flatpak-scope. Такой id не привязывается ни из apps, ни как сосед по исполняемому файлу.
+func Reserved(id string) bool {
+	return id == "gnome" || id == "flatpak"
+}
+
+// ValidID проверяет id приложения из конфига: имя ярлыка без .desktop, ASCII, не зарезервированное слово схем имён и имя самого длинного каталога набора после экранирования умещается в 255 байт.
 func ValidID(id string) error {
 	switch {
 	case id == "":
 		return errors.New("пустой id приложения")
+	case Reserved(id):
+		return fmt.Errorf("id приложения %q зарезервирован: каталог drop-in app-%s-.scope.d накрыл бы все приложения схемы, а не одно", id, id)
 	case strings.HasSuffix(id, ".desktop"):
 		return fmt.Errorf("id приложения %q: суффикс .desktop не пишется", id)
 	case !idRe.MatchString(id):
@@ -166,6 +173,10 @@ func Compute(groups []GroupApps, ix *desktop.Index) Plan {
 			}
 			for _, id := range ids {
 				if members[id] {
+					continue
+				}
+				if Reserved(id) {
+					p.Notes = append(p.Notes, fmt.Sprintf("ярлык %q: id зарезервирован схемой имён юнитов, в набор группы %s не входит", id, g.Name))
 					continue
 				}
 				members[id] = true

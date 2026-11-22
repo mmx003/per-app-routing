@@ -13,6 +13,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"per-app-routing/internal/appbind"
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/nftmark"
 	"per-app-routing/internal/nftmasq"
@@ -59,10 +60,12 @@ type run struct {
 	foreign  *state.Occupied
 	managers map[uint32]managerSlot
 	underlay []nftmark.Underlay
-	all      []*group                   // группы конфига (или снимка при восстановлении)
-	cur      *state.State               // состояние ручного apply: у кого из пользователей могут лежать drop-in
-	walked   map[uint32]bool            // пользователи, чьи drop-in приложений уже сверены в units
-	appsLeft map[string]map[uint32]bool // группа -> пользователи, у которых её drop-in снять не вышло
+	all      []*group                          // группы конфига (или снимка при восстановлении)
+	cur      *state.State                      // состояние ручного apply: у кого из пользователей могут лежать drop-in
+	walked   map[uint32]bool                   // пользователи, чьи drop-in приложений уже сверены в units
+	deferred map[uint32]bool                   // обойдённые в units, у кого файлы прежнего владельца оставлены до sweepRest
+	wants    map[uint32]map[string]appbind.Dir // желаемый набор каталогов drop-in пользователя, обойдённого в units
+	appsLeft map[string]map[uint32]bool        // группа -> пользователи, у которых её drop-in снять не вышло
 }
 
 // Mode - режим запуска: ручной apply (нулевой) либо восстановление по снимку последнего применённого, для всех пользователей или для одного uid.
@@ -73,7 +76,7 @@ type Mode struct {
 
 // Run сводит систему к конфигу (apply) или к снимку последнего применённого (Mode.Restore); результат - код возврата: 0 - всё применено, 1 - часть не применена, 3 - ошибка конфига, 4 - нет root.
 func Run(ctx context.Context, d Deps, p Paths, mode Mode) int {
-	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}, walked: map[uint32]bool{}, appsLeft: map[string]map[uint32]bool{}}
+	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}, walked: map[uint32]bool{}, deferred: map[uint32]bool{}, wants: map[uint32]map[string]appbind.Dir{}, appsLeft: map[string]map[uint32]bool{}}
 	defer r.closeManagers()
 	code := r.execute()
 	switch {
@@ -209,7 +212,7 @@ func (r *run) apply() int {
 	saved := cur.Clone()
 
 	marksOK := r.converge(groups)
-	r.sweepRest()
+	r.sweepRest(marksOK)
 	if marksOK {
 		r.syncMasq(groups, false)
 		for _, g := range groups {

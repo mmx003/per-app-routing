@@ -248,3 +248,25 @@ func TestListDropInsReportsForeignOwnedDir(t *testing.T) {
 		t.Fatalf("чужой дом принят: %+v", got)
 	}
 }
+
+func TestDropInOverLimitIsForeignNotTruncated(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := ids()
+	if err := os.MkdirAll(filepath.Dir(dropFile(home, testDir)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Маркер в первой строке есть, но файл больше предела чтения: прежний readUnit обрезал его и принимал за свой.
+	big := append(appbind.Content("vpn", "Scope"), make([]byte, maxUnitFile+1)...)
+	if err := os.WriteFile(dropFile(home, testDir), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteDropIn(home, uid, gid, testDir, appbind.Content("vpn", "Scope")); !errors.Is(err, ErrForeign) {
+		t.Fatalf("WriteDropIn: %v, want ErrForeign", err)
+	}
+	if ch, err := RemoveDropIn(home, uid, testDir); !errors.Is(err, ErrForeign) || ch {
+		t.Fatalf("RemoveDropIn = %v, %v, want ErrForeign", ch, err)
+	}
+	if got, _ := os.ReadFile(dropFile(home, testDir)); len(got) != len(big) {
+		t.Fatalf("файл изменён: %d байт, было %d", len(got), len(big))
+	}
+}

@@ -250,7 +250,7 @@ func TestAppsAbsentEmptyAndValid(t *testing.T) {
 
 func TestAppsInvalidIDsReportedAtElement(t *testing.T) {
 	long := strings.Repeat("a", 129)
-	for _, id := range []string{"''", "a.desktop", "a/b", "-a", ".a", "a b", "'a\\x00'", "яндекс", "a@b", "a%", long, "'a\\n'"} {
+	for _, id := range []string{"''", "a.desktop", "a/b", "-a", ".a", "a b", "'a\\x00'", "яндекс", "a@b", "a%", long, "'a\\n'", "gnome", "flatpak"} {
 		_, errs := parse(t, appsHead+"    apps: ["+id+"]\n")
 		if len(errs) != 1 || !strings.HasPrefix(errs[0], "c.yaml:5:") || !strings.Contains(errs[0], "apps") {
 			t.Errorf("id %s: ошибки %q, want одна c.yaml:5:... про apps", id, errs)

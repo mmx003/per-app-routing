@@ -8,10 +8,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	sd "github.com/coreos/go-systemd/v22/dbus"
+	godbus "github.com/godbus/dbus/v5"
 
 	"per-app-routing/internal/marker"
 )
@@ -580,5 +584,50 @@ func TestFlagsOpenCloseAreScopedToUserAndWorldReadable(t *testing.T) {
 	}
 	if err := f.Close(4242); err != nil {
 		t.Fatalf("снятие несуществующих флагов: %v", err)
+	}
+}
+
+func TestMatchUnitsFiltersByStatePrefixAndType(t *testing.T) {
+	units := []sd.UnitStatus{
+		{Name: "app-discord-1.scope", ActiveState: "active"},
+		{Name: "app-discord@x.service", ActiveState: "activating"},
+		{Name: "app-discord-2.scope", ActiveState: "inactive"},
+		{Name: "app-discord-3.scope", ActiveState: "failed"},
+		{Name: "app-discord-4.service", ActiveState: "active"},
+		{Name: "app-discordx-5.scope", ActiveState: "active"},
+		{Name: "app-other-6.scope", ActiveState: "active"},
+		{Name: "snap.foo.bar-7.scope", ActiveState: "deactivating"},
+	}
+	scope, svc, snap := UnitPrefix{"app-discord-", "scope"}, UnitPrefix{"app-discord@", "service"}, UnitPrefix{"snap.foo.bar-", "scope"}
+	got := matchUnits(units, []UnitPrefix{scope, svc, snap})
+	want := []UnitSlice{
+		{Name: "app-discord-1.scope", Prefix: scope},
+		{Name: "app-discord@x.service", Prefix: svc},
+		{Name: "snap.foo.bar-7.scope", Prefix: snap},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("matchUnits = %+v, want %+v", got, want)
+	}
+}
+
+func TestEnvOfChecksType(t *testing.T) {
+	if env, err := envOf(godbus.MakeVariant([]string{"A=1", "B=2"})); err != nil || len(env) != 2 {
+		t.Fatalf("[]string: %v, %v", env, err)
+	}
+	if _, err := envOf(godbus.MakeVariant("A=1")); err == nil || !strings.Contains(err.Error(), "ожидался []string") {
+		t.Fatalf("строка: %v", err)
+	}
+}
+
+func TestSliceOfCgroup(t *testing.T) {
+	for cg, want := range map[string]string{
+		"/user.slice/user-1000.slice/user@1000.service/app.slice/app-x-1.scope":           "app.slice",
+		"/user.slice/user-1000.slice/user@1000.service/vpn.slice/app-gnome-x-2.scope":     "vpn.slice",
+		"/user.slice/user-1000.slice/user@1000.service/vpn.slice/app-x@autostart.service": "vpn.slice",
+		"": "",
+	} {
+		if got := sliceOfCgroup(cg); got != want {
+			t.Errorf("sliceOfCgroup(%q) = %q, want %q", cg, got, want)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"syscall"
@@ -159,8 +160,11 @@ func (m *Client) Status(ctx context.Context, unit string) (Status, error) {
 func (m *Client) Enable(ctx context.Context, unit string) error {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
-	_, _, err := m.c.EnableUnitFilesContext(ctx, []string{unit}, false, false)
-	return err
+	if _, _, err := m.c.EnableUnitFilesContext(ctx, []string{unit}, false, false); err != nil {
+		return err
+	}
+	// Без перечитывания UnitFileState остаётся прежним (NeedDaemonReload=yes), и повторный apply включал бы юнит снова.
+	return m.Reload(ctx)
 }
 
 // Disable выключает юнит.
@@ -253,6 +257,10 @@ func (m *Client) Environment(ctx context.Context) ([]string, error) {
 	if err := call.Store(&v); err != nil {
 		return nil, err
 	}
+	return envOf(v)
+}
+
+func envOf(v godbus.Variant) ([]string, error) {
 	env, ok := v.Value().([]string)
 	if !ok {
 		return nil, fmt.Errorf("свойство Environment: тип %T, ожидался []string", v.Value())
@@ -263,7 +271,7 @@ func (m *Client) Environment(ctx context.Context) ([]string, error) {
 // UnitPrefix - префикс имён юнитов и их тип (scope или service).
 type UnitPrefix struct{ Prefix, Type string }
 
-// UnitSlice - работающий юнит с одним из префиксов и slice, в котором он лежит.
+// UnitSlice - работающий юнит с одним из префиксов и slice его cgroup: свойство Slice после перечитывания drop-in уже новое, а процессы остались в старом.
 type UnitSlice struct {
 	Name   string
 	Slice  string
@@ -273,7 +281,7 @@ type UnitSlice struct {
 // activeStates - состояния, в которых у юнита есть процессы.
 var activeStates = map[string]bool{"active": true, "activating": true, "reloading": true, "deactivating": true}
 
-// Units перечисляет работающие юниты app-* и snap.* менеджера, чьё имя начинается с одного из префиксов и кончается на .scope или .service по типу, и читает у каждого свойство Slice.
+// Units перечисляет работающие юниты app-* и snap.* менеджера, чьё имя начинается с одного из префиксов и кончается на .scope или .service по типу, и читает у каждого slice его cgroup.
 func (m *Client) Units(ctx context.Context, prefixes []UnitPrefix) ([]UnitSlice, error) {
 	lctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
@@ -282,32 +290,49 @@ func (m *Client) Units(ctx context.Context, prefixes []UnitPrefix) ([]UnitSlice,
 		return nil, err
 	}
 	var out []UnitSlice
+	for _, u := range matchUnits(units, prefixes) {
+		slice, err := m.cgroupSlice(ctx, u.Name, u.Prefix.Type)
+		if err != nil {
+			return nil, err
+		}
+		u.Slice = slice
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// matchUnits оставляет работающие юниты с одним из префиксов и суффиксом .scope или .service по его типу; первый подошедший префикс.
+func matchUnits(units []sd.UnitStatus, prefixes []UnitPrefix) []UnitSlice {
+	var out []UnitSlice
 	for _, u := range units {
 		if !activeStates[u.ActiveState] {
 			continue
 		}
 		for _, p := range prefixes {
-			if !strings.HasPrefix(u.Name, p.Prefix) || !strings.HasSuffix(u.Name, "."+p.Type) {
-				continue
+			if strings.HasPrefix(u.Name, p.Prefix) && strings.HasSuffix(u.Name, "."+p.Type) {
+				out = append(out, UnitSlice{Name: u.Name, Prefix: p})
+				break
 			}
-			slice, err := m.slice(ctx, u.Name, p.Type)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, UnitSlice{Name: u.Name, Slice: slice, Prefix: p})
-			break
 		}
 	}
-	return out, nil
+	return out
 }
 
-func (m *Client) slice(ctx context.Context, unit, typ string) (string, error) {
+func (m *Client) cgroupSlice(ctx context.Context, unit, typ string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
-	prop, err := m.c.GetUnitTypePropertyContext(ctx, unit, strings.ToUpper(typ[:1])+typ[1:], "Slice")
+	prop, err := m.c.GetUnitTypePropertyContext(ctx, unit, strings.ToUpper(typ[:1])+typ[1:], "ControlGroup")
 	if err != nil {
 		return "", fmt.Errorf("юнит %s: %w", unit, err)
 	}
-	s, _ := prop.Value.Value().(string)
-	return s, nil
+	cg, _ := prop.Value.Value().(string)
+	return sliceOfCgroup(cg), nil
+}
+
+// sliceOfCgroup - имя slice из пути cgroup юнита (.../app.slice/app-x.scope -> app.slice); пустой путь - пустое имя.
+func sliceOfCgroup(cg string) string {
+	if cg == "" {
+		return ""
+	}
+	return path.Base(path.Dir(cg))
 }

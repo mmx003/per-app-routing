@@ -9,6 +9,7 @@ import (
 
 	"per-app-routing/internal/appbind"
 	"per-app-routing/internal/desktop"
+	"per-app-routing/internal/nm"
 	"per-app-routing/internal/userunit"
 )
 
@@ -480,5 +481,132 @@ func TestAppsGroupWithoutAppsDoesNotScanButStillSweeps(t *testing.T) {
 	}
 	if len(e.f.dropins) != 0 {
 		t.Fatalf("сирота не снят: %v", e.f.dropDirs(1000))
+	}
+}
+
+const userChangeBob = "groups:\n  vpn:\n    user: bob\n    exit: Office\n    apps: [discord]\n"
+
+func TestAppsFormerOwnerKeepsFilesWhileNewOwnerGroupIsDown(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.f.running[1001] = false
+	e.setConfig(userChangeBob)
+	mustCode(t, e, CodePartial)
+	f := e.f
+	if len(f.dropDirs(1000)) != 4 || f.idx("RemoveDropIn") >= 0 {
+		t.Fatalf("drop-in прежнего владельца сняты при упавшей группе нового: %v", f.log)
+	}
+	if !f.units[uk(1000, "vpn")] || len(stateGroups(t, e)["vpn"].Former) != 1 {
+		t.Fatalf("юнит прежнего владельца снят: %v, Former %v", f.log, stateGroups(t, e)["vpn"].Former)
+	}
+	f.running[1001] = true
+	mustCode(t, e, 0)
+	if len(f.dropDirs(1000)) != 0 || len(f.dropDirs(1001)) != 4 || f.units[uk(1000, "vpn")] {
+		t.Fatalf("после подъёма менеджера: alice %v, bob %v, юнит %v", f.dropDirs(1000), f.dropDirs(1001), f.units[uk(1000, "vpn")])
+	}
+	if f.last("RemoveDropIn uid=1000") > f.idx("RemoveUnit vpn uid=1000") {
+		t.Fatalf("drop-in снят позже юнита: %v", f.log)
+	}
+}
+
+func TestAppsFormerOwnerKeepsFilesWhenMarksNotLoaded(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.setConfig(userChangeBob)
+	e.f.fail["SetMarks"] = errors.New("nft")
+	mustCode(t, e, CodePartial)
+	if !e.f.units[uk(1000, "vpn")] || len(e.f.dropDirs(1000)) != 4 {
+		t.Fatalf("юнит стоит, а drop-in прежнего владельца сняты: %v", e.f.log)
+	}
+}
+
+func TestAppsFormerOwnerListFailureKeepsItsUnit(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.setConfig(userChangeBob)
+	e.f.fail["ListDropIns"] = errors.New("дом")
+	mustCode(t, e, CodePartial)
+	if !e.f.units[uk(1000, "vpn")] || len(stateGroups(t, e)["vpn"].Former) != 1 {
+		t.Fatalf("юнит прежнего владельца снят без сверки его drop-in: %v", e.f.log)
+	}
+}
+
+const moveBefore = "groups:\n  a:\n    user: alice\n    exit: Office\n    apps: [discord]\n  b:\n    user: alice\n    exit: Home\n"
+const moveAfter = "groups:\n  b:\n    user: alice\n    exit: Home\n    apps: [discord]\n"
+
+func TestAppsMoveBetweenGroupsWhileNewGroupProtectedDefersOldGroupRemoval(t *testing.T) {
+	for name, tweak := range map[string]func(*fake){
+		"выход не получен": func(f *fake) { f.exits["Home"] = nm.Exit{Err: errors.New("нет ответа")} },
+		"NM не отвечает":   func(f *fake) { f.exitsErr = errors.New("нет шины") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, moveBefore)
+			mustCode(t, e, 0)
+			e.setConfig(moveAfter)
+			tweak(e.f)
+			mustCode(t, e, CodePartial)
+			f := e.f
+			stale := slices.ContainsFunc(f.dropDirs(1000), func(dir string) bool {
+				return strings.Contains(string(f.dropins[dk(1000, dir)]), "Slice=a.slice")
+			})
+			if stale && (f.idx("RuleDel") >= 0 || f.idx("RemoveUnit a ") >= 0 || stateGroups(t, e)["a"].Table == 0) {
+				t.Fatalf("в каталогах приложения Slice=a.slice, а группа a снята: %v", f.log)
+			}
+			f.exits["Home"] = nm.Exit{Active: true, Iface: "wlp"}
+			f.exitsErr = nil
+			mustCode(t, e, 0)
+			for _, dir := range f.dropDirs(1000) {
+				if d := string(f.dropins[dk(1000, dir)]); !strings.Contains(d, "Slice=b.slice") {
+					t.Fatalf("%s после повтора: %q", dir, d)
+				}
+			}
+			if _, ok := stateGroups(t, e)["a"]; ok || len(f.dropDirs(1000)) != 4 {
+				t.Fatalf("группа a не снята после повтора: %v", f.log)
+			}
+		})
+	}
+}
+
+func TestAppsReloadAfterSweepRestFailureIsCode1AndFilesStayRemoved(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.setConfig("groups: {}\n")
+	e.f.fail["Reload"] = errors.New("шина")
+	mustCode(t, e, CodePartial)
+	if !strings.Contains(e.stderr.String(), "пользователь uid 1000: перечитывание юнитов") || len(e.f.dropins) != 0 {
+		t.Fatalf("stderr %q, файлов %d", e.stderr.String(), len(e.f.dropins))
+	}
+}
+
+func TestAppsSweepRestSkipsReloadWhenManagerNotRunning(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.f.running[1000] = false
+	e.setConfig("groups: {}\n")
+	mustCode(t, e, 0)
+	if len(e.f.dropins) != 0 || e.f.idx("Reload 1000") >= 0 || strings.Contains(e.stderr.String(), "перечитыва") {
+		t.Fatalf("файлов %d, журнал %v, stderr %q", len(e.f.dropins), e.f.log, e.stderr.String())
+	}
+}
+
+func TestAppsSweepRestManagerErrorWarnsAndKeepsCode1(t *testing.T) {
+	e := newEnv(t, boundCfg("[discord]"))
+	mustCode(t, e, 0)
+	e.f.dialErr[1000] = errors.New("сокет")
+	e.setConfig("groups: {}\n")
+	mustCode(t, e, CodePartial)
+	if !strings.Contains(e.stderr.String(), "юниты не перечитаны") || len(e.f.dropins) != 0 {
+		t.Fatalf("stderr %q, файлов %d", e.stderr.String(), len(e.f.dropins))
+	}
+}
+
+func TestAppsWarningsSkipHeldGroup(t *testing.T) {
+	cfg := "groups:\n  a:\n    user: alice\n    exit: Office\n    apps: [gone1]\n  b:\n    user: alice\n    exit: Home\n    apps: [gone2]\n"
+	e := newEnv(t, cfg)
+	e.f.exits["Home"] = nm.Exit{Err: errors.New("нет ответа")}
+	mustCode(t, e, CodePartial)
+	out := e.stderr.String()
+	if !strings.Contains(out, "приложение gone1 удалено") || strings.Contains(out, "gone2") {
+		t.Fatalf("stderr %s", out)
 	}
 }

@@ -28,6 +28,24 @@ func Openat2(dirfd int, path string, flags, mode, resolve uint64) (int, error) {
 	}
 }
 
+// OpenHome открывает дом пользователя обычным путём (им распоряжается root) и проверяет владельца: от этого дескриптора каталоги и файлы идут через Openat2.
+func OpenHome(home string, uid uint32) (int, error) {
+	fd, err := unix.Open(home, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("домашний каталог %s: %w", home, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Uid != uid {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("домашний каталог %s принадлежит uid %d, а не %d", home, st.Uid, uid)
+	}
+	return fd, nil
+}
+
 // ReadRegular читает открытый файл целиком и закрывает дескриптор: только обычный файл (fstat по дескриптору), не больше max байт.
 func ReadRegular(fd int, name string, max int64) ([]byte, error) {
 	f := os.NewFile(uintptr(fd), name) // #nosec G115 -- дескриптор из open

@@ -14,7 +14,7 @@ func TestValidID(t *testing.T) {
 			t.Errorf("%q: %v", id, err)
 		}
 	}
-	for _, id := range []string{"", "a.desktop", "-a", "a b", "a/b", "яндекс", strings.Repeat("a", 129), "a\n"} {
+	for _, id := range []string{"", "a.desktop", "-a", "a b", "a/b", "яндекс", strings.Repeat("a", 129), "a\n", "gnome", "flatpak"} {
 		if ValidID(id) == nil {
 			t.Errorf("%q принят", id)
 		}
@@ -132,6 +132,17 @@ func TestComputeWithoutIndexGivesFourDirsPerID(t *testing.T) {
 		if w.Group != "vpn" || w.Name != d || w.Section != Section(d) {
 			t.Errorf("%s: %+v", d, w)
 		}
+	}
+}
+
+func TestComputeNeverBindsReservedNeighbor(t *testing.T) {
+	ix := desktop.IndexOf([]desktop.Entry{{ID: "chrome", Key: "exe:/opt/c"}, {ID: "gnome", Key: "exe:/opt/c"}, {ID: "flatpak", Key: "exe:/opt/c"}}, nil)
+	p := Compute([]GroupApps{{Name: "vpn", Apps: []string{"chrome"}}}, ix)
+	if got, want := dirsOf(p), idDirs("chrome"); !slices.Equal(got, want) {
+		t.Fatalf("Want = %v, want %v", got, want)
+	}
+	if len(p.Notes) != 2 {
+		t.Fatalf("Notes = %v", p.Notes)
 	}
 }
 

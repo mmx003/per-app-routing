@@ -62,7 +62,8 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 		r.warnApps(groups, plan, idx)
 	}
 	changed := r.writeApps(uid, gid, home, plan, prot)
-	if r.sweep(uid, home, prot, plan.Want) > 0 {
+	r.wants[uid] = plan.Want
+	if r.sweep(uid, home, prot, plan.Want, false, false) > 0 {
 		changed = true
 	}
 	return changed, &appsPlan{plan: plan, prot: prot, user: user}
@@ -162,8 +163,32 @@ func dropInPath(home, dir string) string {
 	return filepath.Join(home, ".config/systemd/user", dir, appbind.File)
 }
 
-// sweep снимает файлы утилиты вне желаемого набора, кроме файлов защищённых групп; результат - сколько снято. Не снятое по сбою запоминается: группу и прежнего владельца до тех пор не снимают.
-func (r *run) sweep(uid uint32, home string, prot map[string]bool, want map[string]appbind.Dir) int {
+// ownedBy - группа есть в конфиге и принадлежит пользователю: её файлы сверяет units.
+func (r *run) ownedBy(uid uint32, group string) bool {
+	g := r.groupNamed(group)
+	return g != nil && g.cfg.UID == uid
+}
+
+func (r *run) groupNamed(name string) *group {
+	for _, g := range r.all {
+		if g.cfg.Name == name {
+			return g
+		}
+	}
+	return nil
+}
+
+// formerOwner - uid числится прежним владельцем группы, которая осталась в конфиге у другого пользователя: юнит slice у него ещё стоит.
+func (r *run) formerOwner(uid uint32, group string) bool {
+	g := r.groupNamed(group)
+	if g == nil || g.cfg.UID == uid {
+		return false
+	}
+	return slices.ContainsFunc(r.cur.Groups[group].Former, func(o state.Owner) bool { return o.UID == uid })
+}
+
+// sweep снимает файлы утилиты вне желаемого набора, кроме защищённых и тех, чей юнит slice ещё стоит; один механизм для проходов units (final=false) и sweepRest (final=true, когда известно, снимутся ли юниты прежних владельцев); не снятое по сбою запоминается в appsLeft.
+func (r *run) sweep(uid uint32, home string, prot map[string]bool, want map[string]appbind.Dir, final, marksOK bool) int {
 	list, err := r.d.DropIns.List(home, uid)
 	if err != nil {
 		r.warnf("drop-in приложений uid %d: %v", uid, err)
@@ -175,12 +200,24 @@ func (r *run) sweep(uid uint32, home string, prot map[string]bool, want map[stri
 		if !d.Own {
 			continue
 		}
-		if _, ok := want[d.Dir]; ok {
-			continue
-		}
 		group, _ := appbind.GroupOf(d.Data)
-		if prot[group] {
+		_, inWant := want[d.Dir]
+		switch {
+		case r.ownedBy(uid, group):
+			if final || inWant || prot[group] {
+				continue
+			}
+		case inWant:
+			r.left(group, uid)
 			continue
+		case r.formerOwner(uid, group):
+			if !final {
+				r.deferred[uid] = true
+				continue
+			}
+			if r.groupNamed(group).failed || !marksOK {
+				continue
+			}
 		}
 		if d.Err != nil {
 			r.warnf("%s: каталог drop-in - симлинк или чужой владелец, файл не тронут", dropInPath(home, d.Dir))
@@ -213,9 +250,6 @@ func (r *run) left(group string, uid uint32) {
 
 // markLeft - у пользователя не удалось даже перечислить drop-in: снятие всех его групп и его самого как прежнего владельца откладывается.
 func (r *run) markLeft(uid uint32) {
-	if r.cur == nil {
-		return
-	}
 	for name, sg := range r.cur.Groups {
 		if sg.UID == uid || slices.ContainsFunc(sg.Former, func(o state.Owner) bool { return o.UID == uid }) {
 			r.left(name, uid)
@@ -223,33 +257,36 @@ func (r *run) markLeft(uid uint32) {
 	}
 }
 
-// sweepRest снимает drop-in у пользователей, которых units не обошёл: прежние владельцы, владельцы групп, снятых из конфига, пользователи пропущенных групп. Не пишет ничего: без юнита slice группы drop-in класть нельзя.
-func (r *run) sweepRest() {
+// sweepRest снимает drop-in после converge, когда известно, загружено ли правило метки: у пользователей, которых units не обошёл (прежние владельцы, владельцы снятых групп, пользователи пропущенных групп), и у обойденных, оставивших файлы прежнего владельца на потом. Не пишет ничего: без юнита slice группы drop-in класть нельзя.
+func (r *run) sweepRest(marksOK bool) {
 	set := map[uint32]bool{}
 	for _, g := range r.all {
 		set[g.cfg.UID] = true
 	}
-	if r.cur != nil {
-		for _, sg := range r.cur.Groups {
-			set[sg.UID] = true
-			for _, o := range sg.Former {
-				set[o.UID] = true
-			}
+	for _, sg := range r.cur.Groups {
+		set[sg.UID] = true
+		for _, o := range sg.Former {
+			set[o.UID] = true
 		}
 	}
 	for _, uid := range slices.Sorted(maps.Keys(set)) {
-		if r.walked[uid] {
+		if r.walked[uid] && !r.deferred[uid] {
 			continue
 		}
 		home, ok := r.homeOf(uid)
 		if !ok {
 			continue
 		}
-		prot := map[string]bool{}
-		for _, g := range r.groupsOf(uid) {
-			prot[g.cfg.Name] = true
+		prot, want := map[string]bool{}, r.wants[uid]
+		if !r.walked[uid] {
+			var ga []appbind.GroupApps
+			for _, g := range r.groupsOf(uid) {
+				prot[g.cfg.Name] = true
+				ga = append(ga, appbind.GroupApps{Name: g.cfg.Name, Apps: g.cfg.Apps})
+			}
+			want = appbind.Compute(ga, nil).Want
 		}
-		if r.sweep(uid, home, prot, nil) > 0 {
+		if r.sweep(uid, home, prot, want, true, marksOK) > 0 {
 			r.reloadAfterSweep(uid)
 		}
 	}
