@@ -49,10 +49,10 @@ relates_to: BR-007, ADR-0004, ADR-0005
 - Сумма для `--expect` - одна функция `config.Sum` (и `config.NoFile`, `config.ValidExpect`) для `draft.Expect`, `tui.applied`, `apply.fromStdin` и разбора флага.
 - Сообщение после применения при коде не 0 и файле, равном черновику, не утверждает «применено».
 - Поиск ярлыков на экране группы набирает пробел; в мастере пробел отмечает ярлык - строка на шаге говорит, что поиск идёт одним словом.
-- `draft.Render`: комментарии строка в строку над ключом уходят с удалённой группой; хвостовой комментарий строки `groups:` сохраняется.
+- `draft.Render`: комментарии строка в строку над ключом с отступом не глубже ключа уходят с удалённой группой, комментарий глубже ключа (поле предыдущей группы) остаётся; хвостовой комментарий строки `groups:` сохраняется.
 - `config.ReadFile`: отказ на любом шаге чтения несёт причину для `errors.Is`.
 - Профиль NetworkManager, закрытый для пользователя по `connection.permissions` или удалённый между `ListConnections` и `GetSettings`, пропускается, остальные профили видны в мастере (`nm.profiles`, `hiddenProfile`). До правки один такой профиль превращал весь список в ошибку: шапка писала «NetworkManager не отвечает», группу было не создать. Имена ошибок сняты на стенде: от `pauser` `GetSettings` профиля с `connection.permissions user:root` отвечает `org.freedesktop.NetworkManager.Settings.PermissionDenied`, несуществующий путь - `org.freedesktop.DBus.Error.UnknownMethod`. Живая проверка на стенде с таким профилем: шапка перечисляет остальные профили, шаг «выход» мастера предлагает их же. Тест `TestProfilesErrorsAreWholeSnapshotErrorsExceptHiddenProfile` показан красным порчей (пропуск отключён), прочие отказы по-прежнему дают ошибку целиком.
-- Тесты: `review_fixes_test.go` (tui), `TestRenderDeleted*`, `TestRenderEdited*` (draft), `TestFromStdinConfigWriteFailure*` (apply), `sum_test.go` (config).
+- Тесты: `review_fixes_test.go` (tui), `TestRenderDeleted*` (в том числе `TestRenderDeletedGroupKeepsIndentedFieldCommentOfThePreviousGroup`), `TestRenderEdited*` (draft), `TestFromStdinConfigWriteFailure*`, `TestFromStdinChmodOfNewConfigDirFailureIsCode1AndSkipsApply` (apply), `TestProfilesErrorsAreWholeSnapshotErrorsExceptHiddenProfile` (nm), `sum_test.go` (config).
 
 ## Что закреплено тестами (без терминала и root)
 
