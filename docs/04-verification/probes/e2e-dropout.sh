@@ -63,6 +63,11 @@ HAVE() { S "$PU busctl --user list --no-legend 2>/dev/null | grep -c '^org.freed
 for i in $(seq 1 20); do [ "$(HAVE)" = 1 ] && break; sleep 1; done
 ok "подставная служба уведомлений владеет именем на шине сеанса pauser" "$(HAVE)" 1
 
+echo "== 0б. до apply: служба экземпляра шаблона app-$APP@x.service в app.slice - после apply её накроет каталог набора app-$APP@.service.d"
+UC="app-$APP@x.service"
+S "$PU systemd-run --user --quiet --unit='$UC' sleep 900 >/dev/null 2>&1"
+ok "служба $UC запущена в app.slice" "$(in_slice "$UC")" app.slice
+
 echo "== 1. apply: наборы приложений записаны, хуки и таймер стоят, группа открыта"
 ok "код apply" "$(applyc | tail -1)" 0
 ok "таймер сверки идёт" "$(S 'systemctl is-active per-app-routing-restore.timer')" active
@@ -89,7 +94,15 @@ NL=$(nlines); sleep 40
 ok "строк о $U1 в журнале сверки" "$(lines_of "$U1")" 1
 ok "уведомлений не прибавилось" "$(nlines)" "$NL"
 
-echo "== 4. контроли: юнит в группе, чужое приложение, id не целым компонентом: строк нет"
+echo "== 3б. менеджер не раскрывает % и сводит \$\$ к \$ в argv транзиентной службы (StartTransientUnit со свойством ExecStart, как RunTransient)"
+S 'cat > /tmp/pa-argv.sh' <<'SHEOF'
+u="pa-argv-$$.service"
+busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$u" replace 2 Type s oneshot ExecStart 'a(sasb)' 1 /usr/bin/printf 3 /usr/bin/printf '<%s>\n' 'a%nb$$c\d' false 0 >/dev/null && echo "$u"
+SHEOF
+PE=$(S "$PU sh /tmp/pa-argv.sh"); sleep 3
+ok "argv дошёл дословно: формат <%s> не раскрыт спецификатором, \$\$ стал \$, \\ сохранён" "$(S "sudo journalctl _SYSTEMD_USER_UNIT=$PE -o cat --no-pager | grep '^<'")" '<a%nb$c\d>'
+
+echo "== 4. контроли: юнит в группе, чужое приложение, id не целым компонентом, юнит под набором вне группы: строк нет"
 scope_bg "app-newl-$APP-7.scope" vpn.slice >/dev/null; scope_bg "app-newl-otherapp-5.scope" >/dev/null; scope_bg "app-newl-v$APP-6.scope" >/dev/null
 ok "контроль жив: юнит в slice группы" "$(in_slice "app-newl-$APP-7.scope")" vpn.slice
 ok "контроль жив: чужое приложение вне группы" "$(in_slice "app-newl-otherapp-5.scope")" app.slice
@@ -97,6 +110,8 @@ sleep 35
 ok "юнит в slice группы (app-newl-$APP-7.scope) не назван" "$(lines_of app-newl-$APP-7.scope)" 0
 ok "чужое приложение (app-newl-otherapp-5.scope) не названо" "$(lines_of app-newl-otherapp-5.scope)" 0
 ok "id не целым компонентом (app-newl-v$APP-6.scope) не назван" "$(lines_of app-newl-v$APP-6.scope)" 0
+ok "контроль жив: $UC, запущенная до apply, под набором и вне группы" "$(in_slice "$UC")" app.slice
+ok "юнит под набором вне группы ($UC) сверкой не назван" "$(lines_of "$UC")" 0
 
 echo "== 5. apply называет выпавшего на каждом запуске, без уведомления"
 NL=$(nlines)
@@ -104,6 +119,7 @@ ok "код apply" "$(applyc | tail -1)" 0
 ok "apply назвал $U1" "$(S "grep -cF 'юнит $U1;' /tmp/apply.out")" 1
 S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1'
 ok "повторный apply назвал снова" "$(S "grep -cF 'юнит $U1;' /tmp/apply2.out")" 1
+ok "apply не называет юнит под набором вне группы ($UC)" "$(S "grep -cF 'юнит $UC;' /tmp/apply.out /tmp/apply2.out | awk -F: '{s+=\$2} END{print s}'")" 0
 ok "уведомлений от apply нет" "$(nlines)" "$NL"
 
 echo "== 6. префикс из строки журнала в prefixes: apply пишет drop-in, новые запуски идут в группу, оракул отвечает только адресом выхода"
