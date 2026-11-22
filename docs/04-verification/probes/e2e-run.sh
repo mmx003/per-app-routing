@@ -79,7 +79,10 @@ google-chrome-stable --headless=new --disable-gpu --user-data-dir="$D" --no-firs
 p=$!
 sleep 4
 echo "chrome-cgroup $(cat /proc/$p/cgroup)"
-kill $p; wait $p 2>/dev/null; rm -rf "$D"
+kill $p; wait $p 2>/dev/null
+sleep 1
+rm -rf "$D" 2>/dev/null
+exit 0
 SHEOF
 S 'cat > /tmp/pa-cmd-sleep.sh' <<'SHEOF'
 echo ready
