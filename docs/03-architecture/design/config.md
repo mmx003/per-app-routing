@@ -116,7 +116,7 @@ Masquerade ограничен меткой группы: `meta mark <метка>
 |---|---|---|
 | Вход пользователя | drop-in `/etc/systemd/system/user@<uid>.service.d/90-per-app-routing.conf` | `ExecStartPre=-+rm -rf -- /run/per-app-routing/open/N` снимает флаги групп до старта менеджера (командой systemd, не утилитой: сбой или пропажа бинарника не оставляет группу открытой по флагу прошлого экземпляра), `ExecStartPost=-+ pa restore --uid N` открывает группы пользователя |
 | Смена сети | скрипт `/etc/NetworkManager/dispatcher.d/90-per-app-routing` | `pa restore --trigger ДЕЙСТВИЕ`: ставит признак `/run/per-app-routing/pending` и очередь сервиса сверки без ожидания; `pre-up`, `pre-down`, `hostname`, `connectivity-change` игнорируются; код всегда 0 |
-| Сверка | `per-app-routing-restore.service` (oneshot) и `.timer` (`OnBootSec=10s`, `OnUnitActiveSec=15s`) | `pa restore`: пересобирает таблицы и правила; повтор до 5 раз, пока приходят события сети; в журнал - только изменения (уровень notice и выше) |
+| Сверка | `per-app-routing-restore.service` (oneshot) и `.timer` (`OnBootSec=10s`, `OnUnitActiveSec=15s`) | `pa restore`: пересобирает таблицы и правила; повтор до 5 раз, пока приходят события сети; в журнал - изменения (notice) и предупреждения поиска выпавших (warning) |
 
 `pa restore` не читает `config.yaml`: источник - снимок последнего применённого (`applied` в `state.json`, версия 2; `pa apply` пишет его после проверки конфига, до применения: сбой применения снимок не откатывает). Правка конфига без `pa apply` на восстановление не влияет. Снимка нет - сообщение «выполните pa apply», код 1. Блокировка состояния берётся с ожиданием до 30 с (`apply` по-прежнему отказывает сразу).
 
