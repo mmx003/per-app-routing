@@ -33,8 +33,8 @@ relates_to: BR-007, ADR-0004, ADR-0005
 | Статический анализ | `go vet ./...` | exit 0 |
 | Формат | `gofmt -l .` | пусто |
 | Линтер | `go tool golangci-lint run` | 0 issues |
-| Тесты, с гонками | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` | 24 пакета ok, exit 0 |
-| Покрытие операторов | `go test -cover` тех же пакетов (после правок по ревью измерены `internal/draft`, `internal/tui`, `internal/apply`, `internal/config`, `internal/nm`) | `internal/draft` 90.9%, `internal/tui` 84.0%, `cmd/pa` 69.3%, `internal/apply` 89.1% (`FromStdin` 100%, `fromStdin` 85.0%, `writeConfig` 83.3%), `internal/appbind` 98.1%, `internal/config` 90.9%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 70.3% |
+| Тесты, с гонками | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` | 23 пакета с тестами ok (`cmd/pa-nftprobe` без тестов), exit 0 |
+| Покрытие операторов | `go test -cover` тех же пакетов (после правок по ревью измерены `internal/draft`, `internal/tui`, `internal/apply`, `internal/config`, `internal/nm`) | `internal/draft` 90.9%, `internal/tui` 84.0%, `cmd/pa` 69.3%, `internal/apply` 89.3% (`FromStdin` 100%, `fromStdin` 85.0%, `writeConfig` 100%), `internal/appbind` 98.1%, `internal/config` 90.9%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 70.3% |
 | Зависимости | `go tool govulncheck ./...` | No vulnerabilities found |
 
 Не покрыты тестами и исполняются только сквозным прогоном: живые обёртки `tui.Live` (чтение конфига, NetworkManager, поиск ярлыков, менеджер systemd пользователя), `isTerminal` и живой `ui` в `cmd/pa`; отказы `Mkdir`, `os.Chmod` каталога конфига и записи файла в `writeConfig` закреплены тестами (`TestFromStdinConfigWriteFailure*`, `TestFromStdinChmodOfNewConfigDirFailureIsCode1AndSkipsApply`). CI не гонялся: push запрещён.
