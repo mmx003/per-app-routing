@@ -127,7 +127,6 @@ func TestRestoreSkipsExitRoutesWhenUnderlayNotLoaded(t *testing.T) {
 func TestUnderlayNarrowedToEveryPeerOfTunnel(t *testing.T) {
 	e := newEnv(t, oneGroup)
 	e.f.exits["Office"] = nm.Exit{Active: true, Iface: "vpn"}
-	e.f.setWG("vpn", 51820)
 	a, b := netip.MustParseAddrPort("[2001:db8::7]:4500"), netip.MustParseAddrPort("192.0.2.7:51820")
 	e.f.wg = map[string]wgdev.Device{"vpn": {Port: 58575, Peers: []netip.AddrPort{a, b}}}
 	mustCode(t, e, 0)
