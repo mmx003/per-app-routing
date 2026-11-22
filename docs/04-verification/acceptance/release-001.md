@@ -1,3 +1,9 @@
+---
+status: review
+date: 2026-11-22
+relates_to: BR-001, BR-005, NFR-001, NFR-002, NFR-004, ADR-0001, ADR-0002, ADR-0003
+---
+
 # Протокол приёмки. Релиз 001
 
 - Код: ветка feature/auto-restore, коммит 66bc977 (прогон e2e на нём: бинарник `bin/pa`, sha256 c45887bed2c3, первые 12 знаков)
