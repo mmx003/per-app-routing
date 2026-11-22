@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 // CodeRefused - команда не запущена: отказ до запуска (код ошибки использования, как у pa).
 const CodeRefused = 2
 
-// managerTimeout - срок на соединение и первый ответ менеджера вместе; переменная ради теста.
+// managerTimeout - срок на соединение и первый ответ менеджера вместе, не срок жизни соединения: слежение держит его, пока работает команда; переменная ради теста.
 var managerTimeout = 10 * time.Second
 
 const usage = "использование: pa run <группа> -- <команда> [аргументы…]"
@@ -96,19 +97,15 @@ func Run(ctx context.Context, d Deps, args []string) int {
 		r.say(missing)
 		return CodeRefused
 	}
-	mctx, mcancel := context.WithTimeout(ctx, managerTimeout)
+	// Соединение живёт, пока жив mctx: Dial привязывает к нему соединение (godbus закрывает его с контекстом), поэтому срок менеджера - не контекст с таймаутом, а таймер, который отменяет mctx только до первого ответа.
+	mctx, mcancel := context.WithCancel(ctx)
 	defer mcancel()
-	mgr, err := d.Dial(mctx, d.UID)
+	mgr, info, err := r.connect(mctx, mcancel, userunit.UnitName(group))
 	if err != nil {
 		r.say(fmt.Sprintf("менеджер пользователя не отвечает: %v", err))
 		return CodeRefused
 	}
 	defer mgr.Close()
-	info, err := mgr.LoadInfo(mctx, userunit.UnitName(group))
-	if err != nil {
-		r.say(fmt.Sprintf("менеджер пользователя не отвечает: %v", err))
-		return CodeRefused
-	}
 	if !loadedFrom(info, filepath.Join(home, ".config", "systemd", "user", userunit.UnitName(group))) {
 		r.say(missing)
 		return CodeRefused
@@ -124,6 +121,35 @@ func Run(ctx context.Context, d Deps, args []string) int {
 		return ee.Code
 	}
 	return r.launch(ctx, mgr, home, group, argv)
+}
+
+// connect соединяется с менеджером и получает ответ о юните за managerTimeout; по истечении срока отменяет mctx (соединение закрывается), после ответа срок снят и соединение живёт, пока жив mctx.
+func (r *runner) connect(mctx context.Context, cancel context.CancelFunc, unit string) (Manager, userunit.LoadInfo, error) {
+	var expired atomic.Bool
+	timer := time.AfterFunc(managerTimeout, func() { expired.Store(true); cancel() })
+	defer timer.Stop()
+	fail := func(mgr Manager, err error) (Manager, userunit.LoadInfo, error) {
+		if mgr != nil {
+			mgr.Close()
+		}
+		if expired.Load() {
+			err = fmt.Errorf("нет ответа за %s", managerTimeout)
+		}
+		return nil, userunit.LoadInfo{}, err
+	}
+	mgr, err := r.d.Dial(mctx, r.d.UID)
+	if err != nil {
+		return fail(nil, err)
+	}
+	info, err := mgr.LoadInfo(mctx, unit)
+	if err != nil {
+		return fail(mgr, err)
+	}
+	if !timer.Stop() {
+		// Срок вышел вместе с ответом: mctx уже отменён, соединение закрыто.
+		return fail(mgr, errors.New("срок вышел"))
+	}
+	return mgr, info, nil
 }
 
 func closedMessage(group string, err error) string {
@@ -189,12 +215,14 @@ func (r *runner) launch(ctx context.Context, mgr Manager, home, group string, ar
 			}
 		}
 	}()
+	// Статус не забирается, пока не прочитана cgroup процесса: systemd-run, не создавший scope, остаётся в cgroup pa run, а исполнивший команду - в scope.
+	notCreated := waitExited(cmd.Process.Pid) == nil && scopeNotCreated(d.Proc, d.Pid, cmd.Process.Pid)
 	err := cmd.Wait()
 	close(done)
 	cancel()
 	<-watching
 	code := exitCode(cmd.ProcessState, err)
-	if code == 1 && errors.Is(d.FlagErr(d.UID, group), fs.ErrNotExist) {
+	if code == 1 && notCreated && errors.Is(d.FlagErr(d.UID, group), fs.ErrNotExist) {
 		// systemd-run отвечает 1 и когда команда не стартовала: менеджер не запустил slice без флага (AssertPathExists); причину он уже напечатал.
 		r.say(closedMessage(group, fs.ErrNotExist))
 		return CodeRefused

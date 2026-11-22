@@ -383,8 +383,11 @@ func TestProductCodeDoesNotSpawnProcesses(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() && (d.Name() == "netnstest" || d.Name() == "grouprun") { // grouprun: pa run запускает systemd-run
+			if d.IsDir() && d.Name() == "netnstest" {
 				return filepath.SkipDir
+			}
+			if filepath.ToSlash(path) == "../../internal/grouprun/run.go" { // pa run запускает systemd-run; остальной пакет процессов не порождает
+				return nil
 			}
 			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil

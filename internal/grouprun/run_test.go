@@ -8,11 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"per-app-routing/internal/userunit"
@@ -74,6 +76,45 @@ func (m *fakeMgr) Close() { m.closed.Add(1) }
 
 type flagState struct{ err error }
 
+const (
+	selfCgroup  = "/user.slice/user-1000.slice/user@1000.service/app.slice/terminal.scope"
+	scopeCgroup = "/user.slice/user-1000.slice/user@1000.service/vpn.slice/run-r1.scope"
+)
+
+// cgroupProc - /proc с настоящей cgroup у pa run (selfCgroup) и у его дочернего процесса: pid ребёнка заранее не известен; пустая - не читается.
+type cgroupProc struct {
+	fs.FS
+	self    int
+	childCg atomic.Value // string
+}
+
+func (p *cgroupProc) Open(name string) (fs.File, error) {
+	if n, ok := strings.CutSuffix(name, "/cgroup"); ok {
+		cg := selfCgroup
+		if n != strconv.Itoa(p.self) {
+			cg, _ = p.childCg.Load().(string)
+		}
+		if cg == "" {
+			return nil, fs.ErrNotExist
+		}
+		return fstest.MapFS{name: {Data: []byte("0::" + cg + "\n")}}.Open(name)
+	}
+	return p.FS.Open(name)
+}
+
+// lifetimeMgr - менеджер, чьё соединение живёт, пока жив переданный Dial ctx (как у godbus: по его отмене соединение закрывается, каналы сигналов закрываются, вызовы падают).
+type lifetimeMgr struct {
+	*fakeMgr
+	dead atomic.Bool
+}
+
+func (m *lifetimeMgr) ControlGroup(ctx context.Context, unit string) (string, error) {
+	if m.dead.Load() {
+		return "", errors.New("соединение закрыто")
+	}
+	return m.fakeMgr.ControlGroup(ctx, unit)
+}
+
 type env struct {
 	t      *testing.T
 	d      Deps
@@ -87,6 +128,7 @@ type env struct {
 	flagN  atomic.Int32
 	stub   string
 	marker string // существует, если systemd-run был запущен
+	cg     *cgroupProc
 }
 
 const stubScript = `#!/bin/sh
@@ -121,6 +163,8 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, out: &syncBuf{}, errw: &syncBuf{}, home: home, w: newWorld()}
+	e.cg = &cgroupProc{FS: e.w.proc, self: selfPid}
+	e.cg.childCg.Store(scopeCgroup)
 	e.stub = writeScript(t, "systemd-run", stubScript)
 	e.marker = e.stub + ".ran"
 	e.mgr = &fakeMgr{
@@ -131,7 +175,7 @@ func newEnv(t *testing.T) *env {
 	e.flag.Store(flagState{nil})
 	e.d = Deps{
 		UID: uid, Pid: selfPid, Stdout: e.out, Stderr: e.errw,
-		Path: "/usr/bin:/bin", SystemdRun: e.stub, Proc: e.w.proc, Cgroup: e.w.cgroup,
+		Path: "/usr/bin:/bin", SystemdRun: e.stub, Proc: e.cg, Cgroup: e.w.cgroup,
 		User: func(u uint32) (string, string, error) { return "alice", home, nil },
 		Dial: func(ctx context.Context, u uint32) (Manager, error) {
 			e.dials.Add(1)
@@ -429,6 +473,7 @@ func TestRunWaitsForCommandAfterSignalIsHandled(t *testing.T) {
 func TestRunLaunchFailureWithMissingFlagIsRefusalNotCommandCode(t *testing.T) {
 	e := newEnv(t)
 	e.d.SystemdRun = writeScript(t, "systemd-run", "#!/bin/sh\necho 'Failed to start transient scope unit: Assertion failed' >&2\nexit 1\n")
+	e.cg.childCg.Store(selfCgroup) // scope не создан: процесс остался в cgroup pa run
 	// Флаг был при проверке и пропал до запуска: slice не стартовал.
 	e.d.FlagErr = func(uint32, string) error {
 		if e.flagN.Add(1) == 1 {
@@ -439,6 +484,99 @@ func TestRunLaunchFailureWithMissingFlagIsRefusalNotCommandCode(t *testing.T) {
 	code := e.run("vpn", "--", "true")
 	if code != 2 || !strings.Contains(e.errw.String(), "группа vpn закрыта") || !strings.Contains(e.errw.String(), "Assertion failed") {
 		t.Fatalf("код %d, stderr %q", code, e.errw.String())
+	}
+}
+
+// Группа закрылась во время работы команды (менеджер перезапущен и снял флаги, pa restore --close): команда уже в scope, её код 1 остаётся кодом команды.
+func TestRunCommandExitOneAfterGroupClosedDuringRunStaysOne(t *testing.T) {
+	flag := filepath.Join(t.TempDir(), "end")
+	for name, run := range map[string]func(e *env) <-chan int{
+		"команда выходит с 1 сама": func(e *env) <-chan int {
+			res := e.runAsync("vpn", "--", "sh", "-c", "echo ready; while [ ! -e "+flag+" ]; do sleep 0.02; done; exit 1")
+			waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
+			e.flag.Store(flagState{fs.ErrNotExist})
+			if err := os.WriteFile(flag, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return res
+		},
+		"команда перехватила SIGTERM и вышла с 1": func(e *env) <-chan int {
+			res := e.runAsync("vpn", "--", "sh", "-c", "trap 'exit 1' TERM; echo ready; while :; do sleep 0.02; done")
+			waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
+			e.flag.Store(flagState{fs.ErrNotExist})
+			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			return res
+		},
+	} {
+		_ = os.Remove(flag)
+		e := newEnv(t)
+		select {
+		case code := <-run(e):
+			if code != 1 || e.errw.String() != "" {
+				t.Errorf("%s: код %d, stderr %q (want 1 без сообщения о закрытой группе)", name, code, e.errw.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: не завершился", name)
+		}
+	}
+}
+
+// Cgroup процесса не прочитана: отказом код команды не подменяется.
+func TestRunExitOneWithUnreadableCgroupStaysOne(t *testing.T) {
+	e := newEnv(t)
+	e.cg.childCg.Store("")
+	e.d.FlagErr = func(uint32, string) error {
+		if e.flagN.Add(1) == 1 {
+			return nil
+		}
+		return fs.ErrNotExist
+	}
+	if code := e.run("vpn", "--", "false"); code != 1 || e.errw.String() != "" {
+		t.Fatalf("код %d, stderr %q", code, e.errw.String())
+	}
+}
+
+// Срок менеджера - на соединение и первый ответ; слежение после него продолжается, и поздний уход сообщается (godbus закрывает соединение с контекстом Dial).
+func TestRunKeepsWatchingAfterManagerLimit(t *testing.T) {
+	old := managerTimeout
+	managerTimeout = 150 * time.Millisecond
+	defer func() { managerTimeout = old }()
+	e := newEnv(t)
+	lm := &lifetimeMgr{fakeMgr: e.mgr}
+	e.d.Dial = func(ctx context.Context, _ uint32) (Manager, error) {
+		go func() {
+			<-ctx.Done()
+			lm.dead.Store(true)
+			close(e.mgr.events)
+		}()
+		return lm, nil
+	}
+	const unit = "app-late-9.scope"
+	e.w.proc_(5000, selfPid, "late")
+	e.w.unit(unit, "app.slice/"+unit, 5000)
+	flag := filepath.Join(t.TempDir(), "end")
+	res := e.runAsync("vpn", "--", "sh", "-c", "echo ready; while [ ! -e "+flag+" ]; do sleep 0.02; done")
+	waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
+	time.Sleep(3 * managerTimeout)
+	func() {
+		defer func() {
+			if recover() != nil {
+				t.Fatalf("соединение закрыто по сроку менеджера: слежение прекращено; stderr %q", e.errw.String())
+			}
+		}()
+		e.mgr.events <- userunit.UnitEvent{Name: unit, New: true}
+	}()
+	waitFor(t, "сообщение о позднем уходе", func() bool { return strings.Contains(e.errw.String(), "затем sudo pa apply") })
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-res; code != 0 {
+		t.Fatalf("код %d", code)
+	}
+	if strings.Contains(e.errw.String(), "остановлено") || strings.Count(e.errw.String(), "\n") != 3 {
+		t.Fatalf("stderr %q", e.errw.String())
 	}
 }
 

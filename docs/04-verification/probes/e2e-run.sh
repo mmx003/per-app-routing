@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# E2E pa run на стенде pa-e2e (VM 230; pauser, выход pa-vpn/wg0, оракул отвечает адресом клиента): запуск e2e-run.sh <путь к bin/pa>, откат qm rollback 230 clean до и после. Команды идут от pauser без sudo; настоящий менеджер systemd пользователя и настоящий systemd-run. Уход процесса в чужой юнит воспроизводится командой, которая сама запускает systemd-run --scope с нужным именем юнита (запускателей KDE и GNOME на стенде нет).
+# E2E pa run на стенде pa-e2e (VM 230; pauser, выход pa-vpn/wg0, оракул отвечает адресом клиента): запуск e2e-run.sh <путь к bin/pa>, откат qm rollback 230 clean до и после. Команды идут от pauser без sudo; настоящий менеджер systemd пользователя и настоящий systemd-run. Уход процесса в чужой юнит: настоящий Chrome, который проба ставит из репозитория Google в сеансе после отката (базовый снимок не меняется; пакет не скачался - проба печатает причину и уходит имитацией), и команда, сама запускающая systemd-run --scope с нужным именем юнита (запускателей KDE и GNOME на стенде нет).
 set -u
 PA=$(realpath "${1:?путь к bin/pa}")
 STAND=${STAND:-ubuntu@192.168.1.15}; PVE=${PVE:-root@pve.lan}; VMID=${VMID:-230}; SNAP=${SNAP:-clean}
@@ -62,6 +62,25 @@ SHEOF
 S 'cat > /tmp/pa-cmd-cg.sh' <<'SHEOF'
 cat /proc/self/cgroup
 SHEOF
+S 'cat > /tmp/pa-cmd-exit1.sh' <<'SHEOF'
+echo ready
+while [ ! -e /tmp/pa-end ]; do sleep 0.2; done
+exit 1
+SHEOF
+S 'cat > /tmp/pa-cmd-late.sh' <<'SHEOF'
+echo ready
+sleep 13
+systemd-run --user --scope --quiet --unit=app-late-9.scope sleep 1
+echo done
+SHEOF
+S 'cat > /tmp/pa-cmd-chrome.sh' <<'SHEOF'
+D=$(mktemp -d)
+google-chrome-stable --headless=new --disable-gpu --user-data-dir="$D" --no-first-run about:blank >/tmp/chrome.log 2>&1 &
+p=$!
+sleep 4
+echo "chrome-cgroup $(cat /proc/$p/cgroup)"
+kill $p; wait $p 2>/dev/null; rm -rf "$D"
+SHEOF
 S 'cat > /tmp/pa-cmd-sleep.sh' <<'SHEOF'
 echo ready
 sleep ${1:-8}
@@ -122,6 +141,14 @@ fgr c3 vpn -- no-such-command-xyz; ok "группа закрыта и коман
 S 'sudo install -m 0644 -o root -g root /dev/null /run/per-app-routing/open/1001/vpn'
 ok "флаг группы возвращён" "$(S 'test -e /run/per-app-routing/open/1001/vpn && echo да || echo нет')" да
 ok "ни одна из отказанных команд не запущена" "$(S 'test -e /tmp/pa-ran && echo есть || echo нет')" нет
+echo "== 3б. группа закрылась во время работы команды: код команды, а не отказ"
+S 'rm -f /tmp/pa-end'
+bgr x1 vpn -- sh /tmp/pa-cmd-exit1.sh; wait_out x1 ready 15
+S 'sudo rm -f /run/per-app-routing/open/1001/vpn; touch /tmp/pa-end'
+wait_code x1 15
+ok "флаг снят во время работы, команда вышла с 1: код 1" "$(code x1)" 1
+ok "сообщения о закрытой группе нет (stderr пуст)" "$(err x1)" ""
+S 'sudo install -m 0644 -o root -g root /dev/null /run/per-app-routing/open/1001/vpn'
 fgr c3 vpn -- no-such-command-xyz; ok "команда не найдена: код 127" "$(code c3)" 127; ok "сообщение называет команду" "$(count "$(err c3)" 'no-such-command-xyz: команда не найдена в PATH')" 1
 fgr c3 vpn -- /no/such/file; ok "путь не существует: код 127" "$(code c3)" 127
 fgr c3 vpn -- /etc/passwd; ok "файл без прав на исполнение: код 126" "$(code c3)" 126
@@ -143,6 +170,13 @@ ok "сообщение об уходе ровно одно" "$(count "$E" 'пр�
 ok "pa run ничего не записал на диск (дом, конфиг, состояние)" "$(snap_files)" "$BEFORE"
 ok "stdout команды дошёл" "$(out d1)" "done"
 echo "$E" | sed 's/^/  stderr pa run: /'
+echo "== 4а. поздний уход (после срока менеджера 10 с) сообщается, слежение не обрывается"
+bgr l1 vpn -- sh /tmp/pa-cmd-late.sh
+wait_code l1 40; E=$(err l1)
+ok "код команды 0, done" "$(code l1) $(out l1 | tail -1)" "0 done"
+ok "поздний юнит app-late-9.scope назван один раз" "$(count "$E" 'в юнит app-late-9.scope')" 1
+ok "строка конфига apps: ['late']" "$(count "$E" "apps: ['late']")" 1
+ok "предупреждения о слежении нет" "$(count "$E" 'слежение за уходом')" 0
 for tc in "app-gnome-foo-1234.scope|apps: ['foo']" "snap.hello.world-123e4567-e89b-12d3-a456-426614174000.scope|apps: ['hello_world']" "app-flatpak-org.gnome.Calculator-77.scope|apps: ['org.gnome.Calculator']" "weird-thing.scope|схема имени не распознана, сообщите о ней"; do
   U=${tc%%|*}; W=${tc#*|}
   fgr d2 vpn -- sh /tmp/pa-cmd-depart.sh "$U"
@@ -159,6 +193,37 @@ wait_out d4 ready 15
 S "$PU setsid -f systemd-run --user --scope --quiet --unit=app-newl-paapp-4.scope sleep 4 >/dev/null 2>&1 </dev/null"
 wait_code d4 20
 ok "контроль: юнит вне группы, процесс которого не потомок команды, не назван" "$(count "$(err d4)" 'ушёл')" 0
+
+echo "== 4б. юнит под drop-in группы: имя app-paapp-5.scope накрыто каталогом app-paapp-.scope.d, --slice не задан"
+bgr d5 vpn -- sh /tmp/pa-cmd-depart.sh app-paapp-5.scope
+for i in $(seq 1 20); do [ "$(in_slice app-paapp-5.scope)" = vpn.slice ] && break; sleep 0.5; done
+ok "юнит app-paapp-5.scope без --slice попал в vpn.slice (по drop-in группы)" "$(in_slice app-paapp-5.scope)" vpn.slice
+wait_code d5 20
+ok "юнит под drop-in группы не сообщён, stderr пуст" "$(err d5)" ""
+
+echo "== 4в. настоящий Chrome (ADR-0001, п. 13): без google-chrome в группе назван, с ним - тишина и процессы в slice группы"
+if S 'curl -fsSL -m 180 -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q /tmp/chrome.deb' >/tmp/pa-chrome-install.log 2>&1; then
+  echo "  Chrome установлен: $(S 'google-chrome-stable --version 2>&1')"
+  fgr k1 vpn -- sh /tmp/pa-cmd-chrome.sh
+  E=$(err k1)
+  ok "без google-chrome в группе: назван app-com.google.Chrome-<pid>.scope, один раз" "$(grep -cE 'в юнит app-com\.google\.Chrome-[0-9]+\.scope$' <<<"$E")" 1
+  ok "строка конфига apps: ['com.google.Chrome']" "$(count "$E" "apps: ['com.google.Chrome']")" 1
+  ok "Chrome ушёл в app.slice" "$(out k1 | grep -c 'chrome-cgroup .*/app\.slice/app-com\.google\.Chrome-')" 1
+  echo "$E" | sed 's/^/  stderr pa run: /'
+  cfg "    apps: [paapp, google-chrome]\n"
+  ok "код apply с google-chrome в apps" "$(S 'sudo /usr/local/bin/pa apply >/tmp/apply2.out 2>&1; echo $?')" 0
+  wait_slice; ok "slice группы запущен" "$(slice_state)" active
+  fgr k2 vpn -- sh /tmp/pa-cmd-chrome.sh
+  ok "после google-chrome в apps и apply: pa run ничего не печатает" "$(err k2)" ""
+  ok "процессы Chrome лежат в slice группы" "$(out k2 | grep -c 'chrome-cgroup .*/vpn\.slice/app-com\.google\.Chrome-')" 1
+  echo "$(out k2 | grep chrome-cgroup | sed 's/^/  /')"
+else
+  echo "  Chrome не поставлен, причина (хвост журнала установки): $(tail -3 /tmp/pa-chrome-install.log | tr '\n' '|')"
+  echo "  проверка имитацией ухода: потомок команды запускает systemd-run --scope --unit=app-test.x-<pid>.scope"
+  S 'printf "systemd-run --user --scope --quiet --unit=app-test.x-\$\$.scope sleep 2\n" > /tmp/pa-cmd-sim.sh'
+  fgr k1 vpn -- sh /tmp/pa-cmd-sim.sh
+  ok "имитация: назван app-test.x-<pid>.scope с apps: ['test.x']" "$(count "$(err k1)" "apps: ['test.x']")" 1
+fi
 
 echo "== 5. сигналы: SIGINT и SIGQUIT pa run игнорирует и команде их не передаёт; SIGTERM и SIGHUP пересылает"
 bgr s1 vpn -- sh /tmp/pa-cmd-sigs.sh

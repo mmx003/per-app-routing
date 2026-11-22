@@ -1,6 +1,9 @@
 package appbind
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLauncherID(t *testing.T) {
 	const uuid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
@@ -45,5 +48,35 @@ func TestLauncherID(t *testing.T) {
 		if ok && ValidID(id) != nil {
 			t.Errorf("%s: id %q не проходит ValidID", c.unit, id)
 		}
+	}
+}
+
+// Каждая схема каталогов Prefixes распознаётся LauncherID: схема, добавленная в Prefixes без правки launcher.go, не должна давать «не распознана» или чужой id.
+func TestLauncherIDRecognizesEverySchemeOfPrefixes(t *testing.T) {
+	for _, id := range []string{"com.google.Chrome", "my-app", "a", "org.kde.kate", "x.y_z"} {
+		schemes := Prefixes(id)
+		if len(schemes) == 0 {
+			t.Fatal("Prefixes пуст")
+		}
+		for _, u := range schemes {
+			name := strings.TrimSuffix(u.Dir, ".d")
+			if n, ok := strings.CutSuffix(name, ".scope"); ok {
+				name = n + "4242.scope"
+			} else if n, ok := strings.CutSuffix(name, ".service"); ok {
+				name = n + "inst.service"
+			}
+			if got, ok := LauncherID(name); !ok || got != id {
+				t.Errorf("%s (каталог %s): (%q, %v), want (%q, true)", name, u.Dir, got, ok, id)
+			}
+		}
+	}
+	const uuid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+	u, ok := SnapPrefix("telegram-desktop", "telegram")
+	if !ok {
+		t.Fatal("SnapPrefix")
+	}
+	name := strings.TrimSuffix(u.Dir, "-.scope.d") + "-" + uuid + ".scope"
+	if got, ok := LauncherID(name); !ok || got != "telegram-desktop_telegram" {
+		t.Errorf("%s: (%q, %v)", name, got, ok)
 	}
 }
