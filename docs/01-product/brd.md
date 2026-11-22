@@ -5,14 +5,14 @@ product: per-app routing
 status: review
 origin: derived
 reconstructed_from:
-  - POSTANOVKA.md
+  - docs/00-strategy/POSTANOVKA.md
   - .cyborg/passport/why.md
 quality-checks: []
 ---
 
 # BRD продукта: per-app routing
 
-> Реконструировано из `POSTANOVKA.md` и паспорта `.cyborg/passport/why.md`, не согласовано.
+> Реконструировано из `docs/00-strategy/POSTANOVKA.md` (ниже - `POSTANOVKA.md:строка`) и паспорта `.cyborg/passport/why.md`, не согласовано.
 > Описания продукта от оператора на входе онбординга не было. Требования и меры успеха выведены
 > из документов проекта и ждут валидации человеком.
 
