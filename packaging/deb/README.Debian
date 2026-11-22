@@ -1,0 +1,29 @@
+per-app-routing в пакете deb
+============================
+
+Бинарник - /usr/bin/pa. Пакет групп сам не создаёт: конфиг
+/etc/per-app-routing/config.yaml пишет интерфейс pa (без аргументов) или
+пользователь, применяет sudo pa apply; хуки восстановления (сервис и таймер
+per-app-routing-restore, drop-in user@<uid>.service, скрипт dispatcher
+NetworkManager) ставит pa apply, а не пакет.
+
+Установка и обновление: если группы уже применялись (есть
+/var/lib/per-app-routing/state.json), postinst запускает pa apply - хуки
+переходят на /usr/bin/pa, в том числе с прежней ручной установки в
+/usr/local/bin. Сбой apply установку не срывает: поправьте конфиг и
+запустите sudo pa apply.
+
+Удаление: apt remove вызывает pa uninstall - снимаются группы, правила
+nftables, ip rule, таблицы маршрутов, юниты slice, drop-in приложений, файл
+режима службы KDE и хуки; конфиг остаётся, снимок состояния удаляется, и
+повторная установка группы сама не применит. apt purge удаляет ещё
+/var/lib/per-app-routing и /run/per-app-routing; конфиг остаётся и при purge.
+
+Если pa uninstall снял не всё, state.json остаётся (purge его тоже не
+трогает), а объекты снимаются вручную:
+  ip rule del protocol 0xa5 (повторять, пока есть; так же ip -6 rule)
+  ip route flush table N proto 0xa5 (N - таблицы из state.json; так же ip -6)
+  nft delete table inet per_app_routing; nft delete table inet per_app_routing_nat
+  файлы с первой строкой "# per-app-routing: " в /etc/systemd/system,
+  /etc/NetworkManager/dispatcher.d и ~/.config/systemd/user пользователей,
+  затем systemctl daemon-reload и systemctl --user daemon-reload.

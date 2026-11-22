@@ -21,7 +21,7 @@ import (
 
 var version = "dev"
 
-const usage = "использование: pa (без аргументов, от обычного пользователя в терминале - интерфейс) | pa version | pa run ГРУППА -- КОМАНДА [АРГУМЕНТЫ…] (от обычного пользователя) | pa apply [--from-stdin --expect sha256|none] (от root: sudo pa apply) | pa restore [--uid N | --close --uid N | --trigger ДЕЙСТВИЕ] (вызывают systemd и NetworkManager)"
+const usage = "использование: pa (без аргументов, от обычного пользователя в терминале - интерфейс) | pa version | pa run ГРУППА -- КОМАНДА [АРГУМЕНТЫ…] (от обычного пользователя) | pa apply [--from-stdin --expect sha256|none] (от root: sudo pa apply) | pa restore [--uid N | --close --uid N | --trigger ДЕЙСТВИЕ] (вызывают systemd и NetworkManager) | pa uninstall (от root: снять всё, что поставила утилита, конфиг остаётся; вызывает удаление пакета)"
 
 // Сроки запусков из хуков: восстановление укладывается в TimeoutStartSec user@ (90 с), хук NetworkManager не держит его очередь.
 const (
@@ -31,9 +31,10 @@ const (
 
 // commands - исполнители подкоманд; тесты подставляют свои.
 type commands struct {
-	run   func(ctx context.Context, args []string) int
-	apply func(ctx context.Context) int
-	ui    func(stderr io.Writer) int
+	run       func(ctx context.Context, args []string) int
+	apply     func(ctx context.Context) int
+	uninstall func(ctx context.Context) int
+	ui        func(stderr io.Writer) int
 
 	applyStdin func(ctx context.Context, expect string) int
 	restore    func(ctx context.Context, mode apply.Mode) int
@@ -44,8 +45,9 @@ type commands struct {
 func live() commands {
 	deps := func() apply.Deps { return apply.Live(nm.Live{}) }
 	return commands{
-		run:   func(ctx context.Context, args []string) int { return grouprun.Run(ctx, grouprun.Live(), args) },
-		apply: func(ctx context.Context) int { return apply.Run(ctx, deps(), apply.DefaultPaths(), apply.Mode{}) },
+		run:       func(ctx context.Context, args []string) int { return grouprun.Run(ctx, grouprun.Live(), args) },
+		apply:     func(ctx context.Context) int { return apply.Run(ctx, deps(), apply.DefaultPaths(), apply.Mode{}) },
+		uninstall: func(ctx context.Context) int { return apply.Uninstall(ctx, deps(), apply.DefaultPaths()) },
 		ui: func(stderr io.Writer) int {
 			if code, ok := uiGate(os.Getuid(), isTerminal(0) && isTerminal(1), stderr); !ok {
 				return code
@@ -92,6 +94,8 @@ func run(args []string, stdout, stderr io.Writer, c commands) int {
 			return 0
 		case "apply":
 			return c.apply(context.Background())
+		case "uninstall":
+			return c.uninstall(context.Background())
 		}
 	}
 	if len(args) > 1 && args[0] == "apply" {

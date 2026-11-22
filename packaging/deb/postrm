@@ -1,0 +1,13 @@
+#!/bin/sh
+# Purge: снимок и признаки удаляются, если pa uninstall снял всё; конфиг - намерение пользователя, он остаётся.
+set -e
+if [ "$1" = purge ]; then
+	rm -rf /run/per-app-routing
+	if [ -f /var/lib/per-app-routing/state.json ]; then
+		echo "per-app-routing: /var/lib/per-app-routing/state.json оставлен - снято не всё, его объекты снимаются вручную" >&2
+	else
+		rm -rf /var/lib/per-app-routing
+	fi
+	[ -e /etc/per-app-routing/config.yaml ] && echo "per-app-routing: конфиг /etc/per-app-routing/config.yaml оставлен" >&2
+fi
+exit 0

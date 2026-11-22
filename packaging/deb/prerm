@@ -1,0 +1,7 @@
+#!/bin/sh
+# Удаление (не обновление): pa uninstall снимает группы, привязки и хуки, конфиг остаётся; сбой удаление не срывает.
+set -e
+if [ "$1" = remove ]; then
+	/usr/bin/pa uninstall || echo "per-app-routing: pa uninstall завершился с кодом $? - снято не всё (строки выше); ручное снятие - /usr/share/doc/per-app-routing/README.Debian" >&2
+fi
+exit 0

@@ -1,0 +1,7 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: per-app-routing
+Comment: Лицензия проекта не выбрана (BRD, OQ-7); до выбора распространять пакет нельзя.
+
+Files: *
+Copyright: авторы per-app-routing
+License: не выбрана

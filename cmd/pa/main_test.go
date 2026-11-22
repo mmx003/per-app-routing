@@ -12,19 +12,20 @@ import (
 )
 
 type calls struct {
-	apply, restore, close, trigger, run, ui, stdin int
-	expect                                         string
-	runArgs                                        []string
-	mode                                           apply.Mode
-	uid                                            uint32
-	action                                         string
-	code                                           int
+	apply, restore, close, trigger, run, ui, stdin, uninstall int
+	expect                                                    string
+	runArgs                                                   []string
+	mode                                                      apply.Mode
+	uid                                                       uint32
+	action                                                    string
+	code                                                      int
 }
 
 func (k *calls) commands() commands {
 	return commands{
 		run:        func(_ context.Context, a []string) int { k.run++; k.runArgs = a; return k.code },
 		apply:      func(context.Context) int { k.apply++; return k.code },
+		uninstall:  func(context.Context) int { k.uninstall++; return k.code },
 		ui:         func(io.Writer) int { k.ui++; return k.code },
 		applyStdin: func(_ context.Context, e string) int { k.stdin++; k.expect = e; return k.code },
 		restore:    func(_ context.Context, m apply.Mode) int { k.restore++; k.mode = m; return k.code },
@@ -57,6 +58,16 @@ func TestRunApplyPassesItsCode(t *testing.T) {
 	}
 }
 
+func TestRunUninstallPassesItsCode(t *testing.T) {
+	for _, want := range []int{0, 1, 4} {
+		k := &calls{code: want}
+		code := run([]string{"uninstall"}, &bytes.Buffer{}, &bytes.Buffer{}, k.commands())
+		if code != want || k.uninstall != 1 || k.apply != 0 {
+			t.Fatalf("код %d вызовов %d, want %d и 1", code, k.uninstall, want)
+		}
+	}
+}
+
 func TestRunRestoreForms(t *testing.T) {
 	k := &calls{code: 1}
 	if code := run([]string{"restore"}, &bytes.Buffer{}, &bytes.Buffer{}, k.commands()); code != 1 || k.restore != 1 || k.mode.UID != nil {
@@ -84,15 +95,16 @@ func TestRunUnknownCommandPrintsUsageWithAllCommands(t *testing.T) {
 		{"apply", "--from-stdin"}, {"apply", "--expect", "none"}, {"apply", "--from-stdin", "--expect", "xyz"}, {"apply", "--from-stdin", "--expect", sum[:63]},
 		{"apply", "--from-stdin", "--expect", sum + "0"}, {"apply", "--from-stdin", "--expect", "none", "extra"}, {"apply", "--from-stdin", "--expect"},
 		{"restore", "--close"}, {"restore", "--uid", "x"}, {"restore", "--uid", "-1"}, {"restore", "--uid", "99999999999"},
-		{"restore", "extra"}, {"restore", "--trigger", "up", "--uid", "1"}, {"restore", "--trigger", "up", "--close"}, {"restore", "--nope"}}
+		{"restore", "extra"}, {"restore", "--trigger", "up", "--uid", "1"}, {"restore", "--trigger", "up", "--close"}, {"restore", "--nope"},
+		{"uninstall", "--force"}, {"uninstall", "x"}}
 	for _, args := range bad {
 		var errw bytes.Buffer
 		k := &calls{}
 		code := run(args, &bytes.Buffer{}, &errw, k.commands())
-		if code != 2 || k.apply+k.restore+k.close+k.trigger+k.run+k.ui+k.stdin != 0 {
+		if code != 2 || k.apply+k.restore+k.close+k.trigger+k.run+k.ui+k.stdin+k.uninstall != 0 {
 			t.Fatalf("%v: код %d, вызовы %+v", args, code, k)
 		}
-		for _, w := range []string{"version", "run", "apply", "restore"} {
+		for _, w := range []string{"version", "run", "apply", "restore", "uninstall"} {
 			if !strings.Contains(errw.String(), w) {
 				t.Fatalf("%v: в справке нет %q: %q", args, w, errw.String())
 			}

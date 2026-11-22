@@ -1,0 +1,7 @@
+#!/bin/sh
+# Группы уже применялись (снимок есть): pa apply переводит хуки на этот бинарник и его версию; сбой установку не срывает.
+set -e
+if [ "$1" = configure ] && [ -f /var/lib/per-app-routing/state.json ] && [ -f /etc/per-app-routing/config.yaml ]; then
+	/usr/bin/pa apply || echo "per-app-routing: pa apply завершился с кодом $? - поправьте конфиг и запустите sudo pa apply" >&2
+fi
+exit 0
