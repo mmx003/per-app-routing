@@ -8,21 +8,21 @@ relates_to: BR-007, ADR-0004, ADR-0005
 
 Цель: `pa` без аргументов от обычного пользователя в терминале открывает полноэкранный интерфейс: таблица групп пользователя, мастер создания группы, правка выхода, локальной сети, режима, ярлыков и префиксов выпавших приложений, удаление; правки копятся в черновике, перед применением показывается, что изменится, применение - один `sudo pa apply --from-stdin --expect <sha256|none>`. Устройство и порядок отказов - `docs/03-architecture/design/tui.md`; выбор библиотеки - ADR-0005.
 
-**Статус: сквозной сценарий интерфейса на стенде VM 230 пройден на бинарнике закоммиченного кода 7ea2904 (53 проверки «ok», расхождений 0); прежние пробы `e2e-run.sh` (87) и `e2e-dropout.sh` (39) на том же бинарнике - расхождений 0 (код `dropout.Procs` и `SearchUser` общий у `pa run`, `pa apply` и интерфейса); гейты задетых пакетов на машине разработчика зелёные.** Протокол фиксирует только то, что прогнано.
+**Статус: сквозной сценарий интерфейса на стенде VM 230 пройден на бинарнике итогового коммита fa1874b (53 проверки «ok», расхождений 0); прежние пробы `e2e-run.sh` (87) и `e2e-dropout.sh` (39) на том же бинарнике - расхождений 0 (код `dropout.Procs` и `SearchUser` общий у `pa run`, `pa apply` и интерфейса); полный набор гейтов на машине разработчика зелёный.** Протокол фиксирует только то, что прогнано.
 
 ## Бинарник
 
-Собран `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/ ./cmd/...` из чистого дерева на коммите `7ea29046710a11df6a559d7bf65c3d632c3b243d` (`go version -m`: `vcs.revision=7ea29046710a11df6a559d7bf65c3d632c3b243d`, `vcs.modified=false`); после него меняются только документы. `ldd bin/pa` отвечает «не является динамическим исполняемым файлом» (локаль русская; «not a dynamic executable»).
+Собран `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/ ./cmd/...` из чистого дерева на коммите `fa1874bc7bc06c59ffaaaf6efdf7310591b6dd49` - он включает правки по ревью и пропуск недоступного профиля NetworkManager (раздел «Правки после ревью»); после него меняются только документы. Первый прогон стенда шёл на 7ea2904 (sha256 `461548b23bc4ec9d…`) и тоже дал 53 «ok», итог протокола - по прогону на fa1874b. `ldd bin/pa` отвечает «не является динамическим исполняемым файлом» (локаль русская; «not a dynamic executable»).
 
 | Бинарник | sha256 | Сверка на стенде |
 |---|---|---|
-| `bin/pa` (7ea2904) | 461548b23bc4ec9d2bf07dd6d2066e21ae10cb73c1f6e648a051fe0936f79130 | каждая проба: `sha256sum /usr/local/bin/pa` на VM 230 равен локальному (проверка «ok»); `e2e-tui.sh` - `461548b23bc4ec9d` |
+| `bin/pa` (fa1874b) | 8327644431d8ec047bb5aa213408ad58350dbd8d9f71849a4f74cea4ba785442 | каждая проба: `sha256sum /usr/local/bin/pa` на VM 230 равен локальному (проверка «ok»); `e2e-tui.sh` - `8327644431d8ec04` |
 
 Стенд откатывался `qm rollback 230 clean` до и после каждого прогона (`rollback` из `e2e-lib.sh`).
 
 ## Гейты (машина разработчика)
 
-Бинарник и стенд - на 7ea2904 (раздел «Бинарник»). Гейты ниже прогнаны на дереве после правок по ревью (раздел «Правки после ревью») поверх a067508. Тесты - задетых пакетов; полный `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` на этом дереве не гонялся (шаг правки по находкам ограничен задетым); прогон полного набора на a067508 (до правок) сделало ревью - 24 пакета ok, exit 0. Прогон полного набора на итоговом коммите - за приёмкой.
+Гейты прогнаны на fa1874b, полным набором.
 
 В команде тестов нет `CGO_ENABLED=0` намеренно: `-race` требует cgo (`CGO_ENABLED=0 go test -race` отвечает «go: -race requires cgo; enable cgo by setting CGO_ENABLED=1»), поэтому тесты идут с cgo по умолчанию, а `CGO_ENABLED=0` стоит только у сборки поставляемого бинарника (ADR-0004, п. 2).
 
@@ -33,15 +33,15 @@ relates_to: BR-007, ADR-0004, ADR-0005
 | Статический анализ | `go vet ./...` | exit 0 |
 | Формат | `gofmt -l .` | пусто |
 | Линтер | `go tool golangci-lint run` | 0 issues |
-| Тесты задетых пакетов, с гонками | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./cmd/... ./internal/draft ./internal/tui ./internal/apply ./internal/appbind ./internal/config ./internal/dropout ./internal/grouprun ./internal/userunit ./internal/nm ./internal/desktop` | все пакеты ok |
-| Покрытие операторов | `go test -cover` тех же пакетов (после правок по ревью измерены `internal/draft`, `internal/tui`, `internal/apply`, `internal/config`) | `internal/draft` 90.9%, `internal/tui` 84.0%, `cmd/pa` 69.3%, `internal/apply` 89.1% (`FromStdin` 100%, `fromStdin` 85.0%, `writeConfig` 83.3%), `internal/appbind` 98.1%, `internal/config` 90.9%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 68.0% |
+| Тесты, с гонками | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` | 24 пакета ok, exit 0 |
+| Покрытие операторов | `go test -cover` тех же пакетов (после правок по ревью измерены `internal/draft`, `internal/tui`, `internal/apply`, `internal/config`, `internal/nm`) | `internal/draft` 90.9%, `internal/tui` 84.0%, `cmd/pa` 69.3%, `internal/apply` 89.1% (`FromStdin` 100%, `fromStdin` 85.0%, `writeConfig` 83.3%), `internal/appbind` 98.1%, `internal/config` 90.9%, `internal/dropout` 97.8%, `internal/desktop` 94.4%, `internal/grouprun` 92.7%, `internal/userunit` 69.4%, `internal/nm` 70.3% |
 | Зависимости | `go tool govulncheck ./...` | No vulnerabilities found |
 
-Не покрыты тестами и исполняются только сквозным прогоном: живые обёртки `tui.Live` (чтение конфига, NetworkManager, поиск ярлыков, менеджер systemd пользователя), `isTerminal` и живой `ui` в `cmd/pa`, отказ `os.Chmod` каталога конфига в `writeConfig` (отказы `Mkdir` и записи файла закреплены тестом). CI не гонялся: push запрещён.
+Не покрыты тестами и исполняются только сквозным прогоном: живые обёртки `tui.Live` (чтение конфига, NetworkManager, поиск ярлыков, менеджер systemd пользователя), `isTerminal` и живой `ui` в `cmd/pa`; отказы `Mkdir`, `os.Chmod` каталога конфига и записи файла в `writeConfig` закреплены тестами (`TestFromStdinConfigWriteFailure*`, `TestFromStdinChmodOfNewConfigDirFailureIsCode1AndSkipsApply`). CI не гонялся: push запрещён.
 
 ## Правки после ревью
 
-Правки поверх a067508 по находкам ревью; сквозной прогон стенда после них не повторялся (бинарник стенда - 7ea2904), затронутый стендом путь: `sudo.go` (`applyExec.Run`), сверка `--expect` (теперь одна функция `config.Sum`), запись черновика (`draft.Render`).
+Правки поверх a067508 по находкам ревью; сквозной прогон стенда повторён на fa1874b после всех правок.
 
 - Малое окно: вопрос о выходе и удалении виден и отвечается в кадре «Увеличьте окно» (`model.frame`, `handleKey`).
 - Применение: SIGTERM и SIGHUP во время sudo снимают ожидание Enter, код убитого сигналом sudo - 128+N (`sudo.go`).
@@ -51,6 +51,7 @@ relates_to: BR-007, ADR-0004, ADR-0005
 - Поиск ярлыков на экране группы набирает пробел; в мастере пробел отмечает ярлык - строка на шаге говорит, что поиск идёт одним словом.
 - `draft.Render`: комментарии строка в строку над ключом уходят с удалённой группой; хвостовой комментарий строки `groups:` сохраняется.
 - `config.ReadFile`: отказ на любом шаге чтения несёт причину для `errors.Is`.
+- Профиль NetworkManager, закрытый для пользователя по `connection.permissions` или удалённый между `ListConnections` и `GetSettings`, пропускается, остальные профили видны в мастере (`nm.profiles`, `hiddenProfile`). До правки один такой профиль превращал весь список в ошибку: шапка писала «NetworkManager не отвечает», группу было не создать. Имена ошибок сняты на стенде: от `pauser` `GetSettings` профиля с `connection.permissions user:root` отвечает `org.freedesktop.NetworkManager.Settings.PermissionDenied`, несуществующий путь - `org.freedesktop.DBus.Error.UnknownMethod`. Живая проверка на стенде с таким профилем: шапка перечисляет остальные профили, шаг «выход» мастера предлагает их же. Тест `TestProfilesErrorsAreWholeSnapshotErrorsExceptHiddenProfile` показан красным порчей (пропуск отключён), прочие отказы по-прежнему дают ошибку целиком.
 - Тесты: `review_fixes_test.go` (tui), `TestRenderDeleted*`, `TestRenderEdited*` (draft), `TestFromStdinConfigWriteFailure*` (apply), `sum_test.go` (config).
 
 ## Что закреплено тестами (без терминала и root)
@@ -72,7 +73,7 @@ relates_to: BR-007, ADR-0004, ADR-0005
 
 ## Сквозной сценарий на VM 230: `e2e-tui.sh`
 
-Запуск: `bash docs/04-verification/probes/e2e-tui.sh bin/pa` из чистого дерева на 7ea2904 (`e2e-lib.sh`; стенд VM 230, пользователь `pauser`, выход `pa-vpn` (WireGuard, 10.99.0.2), оракул на VM 231 отдаёт адрес источника). Интерфейс работает в tmux под `pauser` (окно 120x40, `TERM=xterm-256color`) и управляется нажатиями клавиш; применение идёт настоящим sudo по правилу `/etc/sudoers.d/pa-tui-probe` без пароля, которое разрешает `pauser` только `/usr/local/bin/pa apply --from-stdin *` и исчезает при откате. Итог по фактическому выводу (прогон 2026-11-22T08:43Z): **53 проверки «ok», расхождений 0, «ИТОГ: все проверки пройдены»**.
+Запуск: `bash docs/04-verification/probes/e2e-tui.sh bin/pa` из чистого дерева на fa1874b (`e2e-lib.sh`; стенд VM 230, пользователь `pauser`, выход `pa-vpn` (WireGuard, 10.99.0.2), оракул на VM 231 отдаёт адрес источника). Интерфейс работает в tmux под `pauser` (окно 120x40, `TERM=xterm-256color`) и управляется нажатиями клавиш; применение идёт настоящим sudo по правилу `/etc/sudoers.d/pa-tui-probe` без пароля, которое разрешает `pauser` только `/usr/local/bin/pa apply --from-stdin *` и исчезает при откате. Итог по фактическому выводу (прогон 2026-11-22T09:28Z): **53 проверки «ok», расхождений 0, «ИТОГ: все проверки пройдены»**.
 
 | Шаг | Что подтверждено |
 |---|---|
@@ -98,5 +99,5 @@ relates_to: BR-007, ADR-0004, ADR-0005
 
 - Запрос пароля sudo из интерфейса: проба идёт с правилом без пароля; sudo читает пароль с терминала, а не со stdin (там черновик), но запрос с паролем на стенде не прогонялся.
 - Терминалы кроме tmux с `xterm-256color`; оболочки GNOME и KDE на стенде нет, ярлыки с `DBusActivatable` проверены тестами на подставных данных.
-- Полный набор тестов репозитория и CI (push запрещён).
+- CI (push запрещён).
 - Пересборка под arm64 не делалась (ADR-0004, п. 2 - только amd64 проверено).
