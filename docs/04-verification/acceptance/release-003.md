@@ -12,7 +12,7 @@ relates_to: BR-001, BR-005, NFR-001, ADR-0001, ADR-0003
 
 ## Бинарники
 
-Собраны `CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...` из чистого дерева. `bin/pa` для сквозного сценария - на коммите `a29459b5ad167c6cf5110f6e811738cbeafb02c3` (`go version -m`: `vcs.revision=a29459b5ad167c6cf5110f6e811738cbeafb02c3`, `vcs.modified=false`); в нём весь Go-код цели, после него меняется только этот протокол. `bin/pa-applyprobe` для пробы с root - на коммите `cc6475ef691a23a834bbee20f247191eed07c403`; после него Go-код менял срок и потолок блока уведомлений (`internal/apply/dropout.go`, комментарий в `deps.go`), ветку, которую проба не исполняет.
+Собраны `CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...` из чистого дерева. `bin/pa` для сквозного сценария - на коммите `a29459b5ad167c6cf5110f6e811738cbeafb02c3` (`go version -m`: `vcs.revision=a29459b5ad167c6cf5110f6e811738cbeafb02c3`, `vcs.modified=false`); в нём весь Go-код цели, после него меняется только этот протокол. `bin/pa-applyprobe` для пробы с root - на коммите `cc6475ef691a23a834bbee20f247191eed07c403`; после него Go-код менял обёртки сроков уведомлений: в `notifyDropouts` срок блока `notifyLimit` заменён на `notifyBlockLimit`, в `notifyUser` добавлены проверка `ctx.Err()` и свой `context.WithTimeout(ctx, notifyLimit)` до `Managers.Dial` (`internal/apply/dropout.go`, комментарий в `deps.go`). Проба исполняет этот путь (уведомление о приложении вне группы, `dropout-check.sh:89`), но в версии `cc6475e`; успешный путь новой версии исполнил сквозной прогон на `a29459b`, а ветку истечения срока (блока и пользователя) не исполняет ни один живой прогон: её закрепляют тесты.
 
 | Бинарник | sha256 | Сверка на стенде |
 |---|---|---|
@@ -32,7 +32,7 @@ relates_to: BR-001, BR-005, NFR-001, ADR-0001, ADR-0003
 | Формат | `gofmt -l .` | пусто |
 | Линтер | `go tool golangci-lint run` | 0 issues |
 | Тесты, весь набор | `PA_REQUIRE_NETNS=1 go test -race -count=1 ./...` | все пакеты ok |
-| Покрытие задетых пакетов | `go test -cover` тех же пакетов | 89.6%, 98.6%, 99.3%, 89.3%, 70.8% операторов; непокрытое в `userunit` и `apply/deps.go` - вызовы живой шины и живые обёртки, в том числе тело `RunTransient` (`StartTransientUnit` и ожидание задания): его исполняет только сквозной прогон ниже |
+| Покрытие задетых пакетов | `PA_REQUIRE_NETNS=1 go test -count=1 -cover ./internal/apply ./internal/config ./internal/userunit ./internal/dropout ./internal/appbind` | `internal/apply` 89.6%, `internal/config` 89.3%, `internal/userunit` 70.8%, `internal/dropout` 98.6%, `internal/appbind` 99.3% операторов; непокрытое в `userunit` и `apply/deps.go` - вызовы живой шины и живые обёртки, в том числе тело `RunTransient` (`StartTransientUnit` и ожидание задания): его исполняет только сквозной прогон ниже |
 | Зависимости | `go tool govulncheck ./...` | No vulnerabilities found |
 
 CI не гонялся: push запрещён.
