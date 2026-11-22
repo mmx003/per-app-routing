@@ -96,10 +96,13 @@ ok "ручной restore не повторяет строку" "$(echo "$OUT" | 
 
 echo "== 3. контроли: не выпавшие не названы (дальше сверку запускает только проба: таймер остановлен, чтобы он не опередил её вывод)"
 NOTIMER=1; systemctl stop per-app-routing-restore.timer
+OTHER=app-newl-otherapp-7.scope
 scope_bg "app-newl-v$APPID-5.scope" 60
+scope_bg "$OTHER" 60
+ok "контроль жив: юнит чужого приложения запущен вне группы" "$(unit_prop "$OTHER" ActiveState) $(in_group "$OTHER")" "active нет"
 OUT=$(PA restore 2>&1)
 ok "id не целым компонентом (v$APPID) не назван" "$(echo "$OUT" | grep -c "app-newl-v$APPID-5.scope")" 0
-ok "чужое приложение не названо" "$(echo "$OUT" | grep -c 'app-other')" 0
+ok "чужое приложение ($OTHER, id не из набора) не названо" "$(echo "$OUT" | grep -c "$OTHER")" 0
 
 echo "== 4. restore --uid поиска не делает"
 scope_bg "app-newl4-$APPID-6.scope" 120

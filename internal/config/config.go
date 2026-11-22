@@ -316,51 +316,24 @@ type appPos struct {
 	line, col int
 }
 
-// apps - список id приложений: только строки, каждый id проверяет appbind.ValidID, повтор в группе - ошибка; ошибочные элементы не попадают в результат.
+// apps - список id приложений: только строки, каждый id проверяет appbind.ValidID, повтор в группе - ошибка.
 func (p *parser) apps(val *yaml.Node) ([]string, []appPos) {
-	switch {
-	case val.Kind == yaml.AliasNode:
-		p.errf(val, "алиасы YAML не поддерживаются")
-		return nil, nil
-	case val.Kind != yaml.SequenceNode:
-		p.errf(val, "поле apps: ожидается список строк")
-		return nil, nil
-	}
-	var ids []string
-	var pos []appPos
-	first := map[string]int{}
-	for _, item := range val.Content {
-		switch {
-		case item.Kind == yaml.AliasNode:
-			p.errf(item, "алиасы YAML не поддерживаются")
-			continue
-		case item.Kind != yaml.ScalarNode || item.Tag != "!!str":
-			p.errf(item, "поле apps: элемент должен быть строкой")
-			continue
-		}
-		if err := appbind.ValidID(item.Value); err != nil {
-			p.errf(item, "поле apps: %v", err)
-			continue
-		}
-		if line, ok := first[item.Value]; ok {
-			p.errf(item, "повтор приложения %q (первый раз в строке %d)", item.Value, line)
-			continue
-		}
-		first[item.Value] = item.Line
-		ids = append(ids, item.Value)
-		pos = append(pos, appPos{item.Value, item.Line, item.Column})
-	}
-	return ids, pos
+	return p.stringList(val, "apps", "приложения", appbind.ValidID)
 }
 
-// prefixes - список префиксов: только строки, каждый проверяет appbind.ValidPrefix, повтор в группе - ошибка; ошибочные элементы не попадают в результат.
+// prefixes - список префиксов: только строки, каждый проверяет appbind.ValidPrefix, повтор в группе - ошибка.
 func (p *parser) prefixes(val *yaml.Node) ([]string, []appPos) {
+	return p.stringList(val, "prefixes", "префикса", appbind.ValidPrefix)
+}
+
+// stringList - общий разбор списка строк поля группы: алиасы YAML и не список - ошибка, элемент не строка (тег !!str) - ошибка, valid отклоняет неверное значение, повтор в группе - ошибка с номером строки первого (repeated - что повторено, в родительном падеже). Ошибочные элементы в результат не попадают.
+func (p *parser) stringList(val *yaml.Node, field, repeated string, valid func(string) error) ([]string, []appPos) {
 	switch {
 	case val.Kind == yaml.AliasNode:
 		p.errf(val, "алиасы YAML не поддерживаются")
 		return nil, nil
 	case val.Kind != yaml.SequenceNode:
-		p.errf(val, "поле prefixes: ожидается список строк")
+		p.errf(val, "поле %s: ожидается список строк", field)
 		return nil, nil
 	}
 	var list []string
@@ -372,15 +345,15 @@ func (p *parser) prefixes(val *yaml.Node) ([]string, []appPos) {
 			p.errf(item, "алиасы YAML не поддерживаются")
 			continue
 		case item.Kind != yaml.ScalarNode || item.Tag != "!!str":
-			p.errf(item, "поле prefixes: элемент должен быть строкой")
+			p.errf(item, "поле %s: элемент должен быть строкой", field)
 			continue
 		}
-		if err := appbind.ValidPrefix(item.Value); err != nil {
-			p.errf(item, "поле prefixes: %v", err)
+		if err := valid(item.Value); err != nil {
+			p.errf(item, "поле %s: %v", field, err)
 			continue
 		}
 		if line, ok := first[item.Value]; ok {
-			p.errf(item, "повтор префикса %q (первый раз в строке %d)", item.Value, line)
+			p.errf(item, "повтор %s %q (первый раз в строке %d)", repeated, item.Value, line)
 			continue
 		}
 		first[item.Value] = item.Line

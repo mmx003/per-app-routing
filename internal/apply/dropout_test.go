@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -340,6 +341,47 @@ func TestDropoutNotificationsGoToTheOwnerOfTheGroup(t *testing.T) {
 	}
 }
 
+// Потолок уведомлений - на проход, а не на пользователя: три вместе с «и ещё N», первые по uid.
+func TestDropoutNotificationCeilingIsPerPassAcrossUsers(t *testing.T) {
+	cfg := "groups:\n  a:\n    user: alice\n    exit: Office\n    apps: [code]\n  b:\n    user: bob\n    exit: Office\n    apps: [code]\n"
+	for name, tc := range map[string]struct {
+		alice, bob int
+		owners     []uint32
+		rest       string
+	}{
+		"по три":     {3, 3, []uint32{1000, 1000, 1000}, "и ещё 4"},
+		"один и три": {1, 3, []uint32{1000, 1001, 1001}, "и ещё 2"},
+		"два и два":  {2, 2, []uint32{1000, 1000, 1001}, "и ещё 2"},
+		"всего три":  {1, 2, []uint32{1000, 1001, 1001}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, cfg)
+			mustCode(t, e, 0)
+			for i := range tc.alice {
+				e.f.cgroupUnit(1000, fmt.Sprintf("app.slice/app-n%d-code-1.scope", i))
+			}
+			for i := range tc.bob {
+				e.f.cgroupUnit(1001, fmt.Sprintf("app.slice/app-n%d-code-1.scope", i))
+			}
+			mustRestore(t, e, nil, 0)
+			var got []uint32
+			for _, c := range e.f.transient {
+				got = append(got, c.uid)
+			}
+			if !slices.Equal(got, tc.owners) {
+				t.Fatalf("адресаты уведомлений %v, want %v", got, tc.owners)
+			}
+			last := strings.Join(e.f.transient[len(got)-1].argv, " ")
+			if has := strings.Contains(last, "и ещё"); has != (tc.rest != "") || !strings.Contains(last, tc.rest) {
+				t.Fatalf("последнее уведомление %q, want «%s»", last, tc.rest)
+			}
+			if n := countLines(e.stderr.String(), "запущено вне группы"); n != tc.alice+tc.bob {
+				t.Fatalf("строк журнала %d, want %d", n, tc.alice+tc.bob)
+			}
+		})
+	}
+}
+
 func TestDropoutJournalPrefixIsWarning(t *testing.T) {
 	e := dropEnv(t)
 	e.tweak = func(d *Deps) { d.Journal = true }
@@ -387,6 +429,20 @@ func TestDropoutApplySkippedOnConfigErrorAndWithoutRoot(t *testing.T) {
 	mustCode(t, e, CodeNotRoot)
 	if strings.Contains(e.stderr.String(), "вне группы") {
 		t.Fatalf("поиск без root: %q", e.stderr.String())
+	}
+}
+
+func TestDropoutApplyCutByDepthIsOneWarningAndNamesFound(t *testing.T) {
+	e := dropEnv(t)
+	e.f.cgroupUnit(1000, dropUnit)
+	e.f.cgroupUnit(1000, "a.slice/b.slice/c.slice/d.slice/e.slice/f.slice/g.slice/h.slice/i.slice/app-deep-code-1.scope")
+	mustCode(t, e, 0)
+	out := e.stderr.String()
+	if n := countLines(out, "обход cgroup оборван"); n != 1 {
+		t.Fatalf("строк об обрыве %d, want 1: %q", n, out)
+	}
+	if !strings.Contains(out, droppedLine) {
+		t.Fatalf("найденное до обрыва не названо: %q", out)
 	}
 }
 

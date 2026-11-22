@@ -15,7 +15,7 @@ import (
 	"per-app-routing/internal/state"
 )
 
-// Потолки сообщений о выпавших: строки журнала за проход (вместе со строкой «и ещё N»), уведомления одному пользователю за проход (так же) и срок всех уведомлений прохода: сбой службы уведомлений не должен задерживать сверку сети.
+// Потолки сообщений о выпавших (цель dropout-search): строки журнала за проход и уведомления за проход - каждый вместе с «и ещё N» - и срок всех уведомлений прохода: сбой службы уведомлений не должен задерживать сверку сети.
 const (
 	maxDropLines = 20
 	maxNotify    = 3
@@ -175,10 +175,14 @@ func (d Deps) remember(path string, mem dropout.Memory, s dropSearch, shown []dr
 	return dropout.SaveMemory(path, next)
 }
 
-// notification - заголовок и текст одного уведомления рабочего стола.
-type notification struct{ title, body string }
+// notification - заголовок и текст одного уведомления рабочего стола и его адресат.
+type notification struct {
+	uid         uint32
+	user        string
+	title, body string
+}
 
-// notificationsFor - уведомления одному пользователю: не больше maxNotify вместе с уведомлением «и ещё N».
+// notificationsFor - уведомления прохода: не больше maxNotify на весь проход вместе с уведомлением «и ещё N»; «и ещё N» получает владелец первого непоказанного выпавшего. items идут по возрастанию uid, порядок сохраняется.
 func notificationsFor(items []dropFinding) []notification {
 	one := items
 	if len(items) > maxNotify {
@@ -187,12 +191,16 @@ func notificationsFor(items []dropFinding) []notification {
 	var out []notification
 	for _, f := range one {
 		out = append(out, notification{
+			uid:   f.uid,
+			user:  f.user,
 			title: fmt.Sprintf("per-app-routing: %s вне группы %s", appbind.Unescape(f.ID), f.Group),
 			body:  fmt.Sprintf("%s: %s", f.Unit, f.hint()),
 		})
 	}
 	if rest := len(items) - len(one); rest > 0 {
 		out = append(out, notification{
+			uid:   items[len(one)].uid,
+			user:  items[len(one)].user,
 			title: fmt.Sprintf("per-app-routing: и ещё %d", rest),
 			body:  "остальные выпавшие юниты названы в журнале: journalctl -u per-app-routing-restore",
 		})
@@ -206,32 +214,35 @@ func notifyArgv(n notification) []string {
 		"susssasa{sv}i", "per-app-routing", "0", "", n.title, n.body, "0", "0", "-1"}
 }
 
-// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя; сбой - строка журнала с причиной, юнит остаётся названным.
+// notifyDropouts шлёт названным выпавшим уведомления закрытым сокетом менеджера пользователя, не больше maxNotify за проход; сбой - строка журнала с причиной, юнит остаётся названным.
 func (d Deps) notifyDropouts(ctx context.Context, shown []dropFinding) {
-	if len(shown) == 0 {
+	list := notificationsFor(shown)
+	if len(list) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, notifyLimit)
 	defer cancel()
-	for start := 0; start < len(shown); {
+	for start := 0; start < len(list); {
 		end := start
-		for end < len(shown) && shown[end].uid == shown[start].uid {
+		for end < len(list) && list[end].uid == list[start].uid {
 			end++
 		}
-		d.notifyUser(ctx, shown[start].user, shown[start].uid, shown[start:end])
+		d.notifyUser(ctx, list[start:end], start)
 		start = end
 	}
 }
 
-func (d Deps) notifyUser(ctx context.Context, user string, uid uint32, items []dropFinding) {
+// notifyUser - уведомления одного пользователя; first - номер первого в проходе, чтобы имена служб не повторялись.
+func (d Deps) notifyUser(ctx context.Context, list []notification, first int) {
+	user, uid := list[0].user, list[0].uid
 	m, err := d.Managers.Dial(ctx, uid)
 	if err != nil {
 		d.warn("уведомление пользователю %s не отправлено: менеджер пользователя: %v", user, err)
 		return
 	}
 	defer m.Close()
-	for i, n := range notificationsFor(items) {
-		name := fmt.Sprintf("per-app-routing-notify-%d-%d-%d.service", os.Getpid(), uid, i)
+	for i, n := range list {
+		name := fmt.Sprintf("per-app-routing-notify-%d-%d-%d.service", os.Getpid(), uid, first+i)
 		if err := m.RunTransient(ctx, name, "per-app-routing: уведомление о приложении вне группы", notifyArgv(n)); err != nil {
 			d.warn("уведомление пользователю %s не отправлено: %v", user, err)
 		}

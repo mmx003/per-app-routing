@@ -229,14 +229,19 @@ func escapeExec(argv []string) []string {
 	return out
 }
 
-// RunTransient запускает транзиентную службу Type=oneshot с командой argv (argv[0] - абсолютный путь) и ждёт её завершения не дольше callLimit; не done - ошибка. Служба убирается менеджером сразу после завершения, в том числе неудачного.
-func (m *Client) RunTransient(ctx context.Context, name, description string, argv []string) error {
-	props := []sd.Property{
+// transientProps - свойства транзиентной службы: oneshot, команда без раскрытия $, служба не остаётся в памяти менеджера после завершения.
+func transientProps(description string, argv []string) []sd.Property {
+	return []sd.Property{
 		sd.PropType("oneshot"),
 		sd.PropDescription(description),
 		sd.PropExecStart(escapeExec(argv), false),
 		{Name: "CollectMode", Value: godbus.MakeVariant("inactive-or-failed")},
 	}
+}
+
+// RunTransient запускает транзиентную службу Type=oneshot с командой argv (argv[0] - абсолютный путь) и ждёт её завершения не дольше callLimit; не done - ошибка. Служба убирается менеджером сразу после завершения, в том числе неудачного.
+func (m *Client) RunTransient(ctx context.Context, name, description string, argv []string) error {
+	props := transientProps(description, argv)
 	return m.job(ctx, "служба", name, func(ctx context.Context, name, mode string, ch chan<- string) (int, error) {
 		return m.c.StartTransientUnitContext(ctx, name, mode, props, ch)
 	})

@@ -194,7 +194,7 @@ func Live(exits Exits) Deps {
 		DropIns:   liveDropIns{},
 		EnvFiles:  liveEnvFiles{},
 		Desktops:  liveDesktops{},
-		Cgroup:    os.DirFS("/sys/fs/cgroup"),
+		Cgroup:    os.DirFS(nftmark.CgroupRoot),
 		SlicePath: SlicePath,
 		Flags:     userunit.LiveFlags(),
 		System:    liveSystem{},

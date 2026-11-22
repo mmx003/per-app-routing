@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -641,6 +642,31 @@ func TestSliceOfCgroup(t *testing.T) {
 		if got := sliceOfCgroup(cg); got != want {
 			t.Errorf("sliceOfCgroup(%q) = %q, want %q", cg, got, want)
 		}
+	}
+}
+
+func TestTransientPropsAreOneshotCollectedWithEscapedCommand(t *testing.T) {
+	argv := []string{"/usr/bin/busctl", "--user", "$HOME", "100%"}
+	got := map[string]godbus.Variant{}
+	for _, p := range transientProps("описание", argv) {
+		got[p.Name] = p.Value
+	}
+	if len(got) != 4 || got["Type"].Value() != "oneshot" || got["CollectMode"].Value() != "inactive-or-failed" || got["Description"].Value() != "описание" {
+		t.Fatalf("свойства %v", got)
+	}
+	exec := reflect.ValueOf(got["ExecStart"].Value())
+	if exec.Kind() != reflect.Slice || exec.Len() != 1 {
+		t.Fatalf("ExecStart %v", got["ExecStart"])
+	}
+	cmd := exec.Index(0)
+	if path := cmd.FieldByName("Path").String(); path != "/usr/bin/busctl" {
+		t.Fatalf("Path %q", path)
+	}
+	if args, _ := cmd.FieldByName("Args").Interface().([]string); !slices.Equal(args, []string{"/usr/bin/busctl", "--user", "$$HOME", "100%"}) {
+		t.Fatalf("Args %q", args)
+	}
+	if cmd.FieldByName("UncleanIsFailure").Bool() {
+		t.Fatal("UncleanIsFailure должен быть false")
 	}
 }
 

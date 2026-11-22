@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"per-app-routing/internal/appbind"
 )
 
 func lookupOK(name string) (User, error) {
@@ -367,6 +369,46 @@ func TestPrefixesWrongShapes(t *testing.T) {
 		_, errs := parse(t, appsHead+tail)
 		if len(errs) == 0 {
 			t.Errorf("%s: принято", name)
+		}
+	}
+}
+
+// Образец config.yaml из config.md разбирается без ошибок, и его префиксы содержат id своей группы: пользователь, скопировавший образец, не получит отказа.
+func TestFormatSampleOfConfigDocIsAccepted(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "03-architecture", "design", "config.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(doc), "## Формат\n\n```yaml\n")
+	sample, _, ok2 := strings.Cut(rest, "```")
+	if !ok || !ok2 {
+		t.Fatal("в config.md нет образца под «## Формат»")
+	}
+	cfg, errs := parse(t, sample)
+	if len(errs) != 0 || len(cfg.Groups) == 0 {
+		t.Fatalf("образец: %d групп, ошибки %q", len(cfg.Groups), errs)
+	}
+	var groups []appbind.GroupApps
+	for _, g := range cfg.Groups {
+		if len(g.Prefixes) == 0 {
+			t.Fatalf("в образце группы %s нет prefixes", g.Name)
+		}
+		groups = append(groups, appbind.GroupApps{Name: g.Name, Apps: g.Apps, Prefixes: g.Prefixes})
+	}
+	if p := appbind.Compute(groups, nil); len(p.Rejected) != 0 {
+		t.Fatalf("префиксы образца без id группы: %v", p.Rejected)
+	}
+}
+
+// Алиас вместо списка prefixes и алиас-элемент отклоняются с местом ошибки.
+func TestPrefixesAliasRejectedWithPosition(t *testing.T) {
+	for name, tc := range map[string]struct{ tail, pos string }{
+		"вместо списка": {"    apps: &a [code]\n    prefixes: *a\n", "c.yaml:6:15:"},
+		"элемент":       {"    apps: [&e code]\n    prefixes: [*e]\n", "c.yaml:6:16:"},
+	} {
+		_, errs := parse(t, appsHead+tc.tail)
+		if len(errs) != 1 || !strings.HasPrefix(errs[0], tc.pos) || !strings.Contains(errs[0], "алиасы YAML не поддерживаются") {
+			t.Errorf("%s: ошибки %q, want одна %s про алиасы", name, errs, tc.pos)
 		}
 	}
 }
