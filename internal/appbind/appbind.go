@@ -4,7 +4,9 @@ package appbind
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +245,46 @@ type Plan struct {
 	Members   map[string][]string // группа -> id набора (apps и соседи по исполняемому файлу)
 	Notes     []string            // что не вошло в набор и почему
 	Rejected  []Rejected          // префиксы без id набора группы: не записываются
+}
+
+// Warnings - предупреждения плана одного пользователя: каталоги, на которые претендуют несколько групп, и префиксы без id набора; текст общий для apply и интерфейса.
+func (p Plan) Warnings(user string) []string {
+	type shared struct {
+		groups string
+		apps   []string
+		dirs   int
+		prefix bool
+	}
+	by := map[string]*shared{}
+	for _, c := range p.Conflicts {
+		key := strings.Join(c.Groups, ", ")
+		s := by[key]
+		if s == nil {
+			s = &shared{groups: key}
+			by[key] = s
+		}
+		s.dirs++
+		s.prefix = s.prefix || c.Prefix
+		for _, a := range c.Apps {
+			if !slices.Contains(s.apps, a) {
+				s.apps = append(s.apps, a)
+			}
+		}
+	}
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(by)) {
+		s := by[key]
+		slices.Sort(s.apps)
+		if s.prefix {
+			out = append(out, fmt.Sprintf("пользователь %s: группы %s претендуют на один каталог drop-in через prefixes или apps (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs))
+			continue
+		}
+		out = append(out, fmt.Sprintf("пользователь %s: группы %s делят исполняемый файл (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs))
+	}
+	for _, x := range p.Rejected {
+		out = append(out, fmt.Sprintf("пользователь %s: группа %s: префикс %q не содержит целым компонентом id из apps группы или соседа по исполняемому файлу: drop-in не записан", user, x.Group, x.Prefix))
+	}
+	return out
 }
 
 // Rejected - префикс группы, который не содержит целым компонентом ни одного id набора группы.

@@ -48,6 +48,17 @@ func TestParseEntry(t *testing.T) {
 	}
 }
 
+func TestParseEntryNameTypeAndNoDisplay(t *testing.T) {
+	f := ParseEntry([]byte("[Desktop Entry]\nName[ru]=Огненная лиса\nName=Firefox Web Browser\nName=second\nType=Application\nNoDisplay=true\nExec=ff\n"))
+	if f.Name != "Firefox Web Browser" || f.Type != "Application" || !f.NoDisplay {
+		t.Fatalf("Fields = %+v, want Name без локали (первый), Type, NoDisplay", f)
+	}
+	g := ParseEntry([]byte("[Desktop Entry]\nName[ru]=только локаль\nType=Link\nNoDisplay=false\n"))
+	if g.Name != "" || g.Type != "Link" || g.NoDisplay {
+		t.Fatalf("Fields = %+v, want пустой Name при одной локали", g)
+	}
+}
+
 func exe(t *testing.T, p string) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
@@ -232,6 +243,22 @@ func TestScanReadsEntriesWithKeysAndNeighbors(t *testing.T) {
 	}
 	if _, ok := ix.Autostart["chrome-boot"]; !ok {
 		t.Fatal("автозапуск не прочитан")
+	}
+}
+
+func TestScanKeepsNameTypeAndNoDisplayInEntry(t *testing.T) {
+	tr := newTree(t)
+	tr.put("apps/fox.desktop", "[Desktop Entry]\nName=Fox\nType=Application\nExec=fox\n")
+	tr.put("apps/helper.desktop", "[Desktop Entry]\nName=Helper\nType=Application\nNoDisplay=true\nExec=h\n")
+	ix, errs := scan(tr, tr.dirs("apps"))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if e := ix.Apps["fox"]; e.Name != "Fox" || e.Type != "Application" || e.NoDisplay {
+		t.Fatalf("fox = %+v", e)
+	}
+	if e := ix.Apps["helper"]; e.Name != "Helper" || !e.NoDisplay {
+		t.Fatalf("helper = %+v: NoDisplay-ярлык установлен, но скрыт", e)
 	}
 }
 

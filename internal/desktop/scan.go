@@ -38,7 +38,10 @@ type Entry struct {
 	Path            string
 	Key             string // ключ тождества исполняемого файла (Key); пусто - соседей нет
 	DBusActivatable bool
-	Snap            bool // ярлык из каталога snapd
+	Name            string // Name ярлыка без локали; пусто - ключа нет
+	Type            string // Type из ярлыка (Application, Link, Directory)
+	NoDisplay       bool   // ярлык скрыт из меню, но установлен
+	Snap            bool   // ярлык из каталога snapd
 	SnapName        string
 	SnapApp         string
 }
@@ -267,7 +270,7 @@ func (s *scanner) file(d Dir, sub, name string, dirfd int, seen map[string]bool,
 	if fields.Hidden {
 		return
 	}
-	e := Entry{ID: id, Path: filepath.Join(d.Path, sub, name), Key: Key(fields, s.res), DBusActivatable: fields.DBusActivatable}
+	e := Entry{ID: id, Path: filepath.Join(d.Path, sub, name), Key: Key(fields, s.res), DBusActivatable: fields.DBusActivatable, Name: fields.Name, Type: fields.Type, NoDisplay: fields.NoDisplay}
 	if d.Snap && !auto {
 		base := strings.TrimSuffix(name, ".desktop")
 		if i := strings.LastIndex(base, "_"); i > 0 {

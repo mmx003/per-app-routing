@@ -119,36 +119,12 @@ func topSlice(cg string, uid uint32) (top string, ok bool) {
 
 // hasDescendant - в cgroup юнита (и вложенных, в пределах) есть процесс, чья цепочка родителей доходит до pa run.
 func (t *Tracker) hasDescendant(cg string) bool {
-	dirs := 0
-	var walk func(dir string, depth int) bool
-	walk = func(dir string, depth int) bool {
-		dirs++
-		data, err := fs.ReadFile(t.Cgroup, dir+"/cgroup.procs")
-		if err == nil {
-			for _, f := range strings.Fields(string(data)) {
-				if pid, err := strconv.Atoi(f); err == nil && t.descends(pid) {
-					return true
-				}
-			}
-		}
-		if depth >= maxCgroupDepth {
-			return false
-		}
-		ents, err := fs.ReadDir(t.Cgroup, dir)
-		if err != nil {
-			return false
-		}
-		for _, e := range ents {
-			if dirs >= maxCgroupDirs {
-				return false
-			}
-			if e.IsDir() && walk(dir+"/"+e.Name(), depth+1) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(strings.Trim(cg, "/"), 0)
+	found := false
+	_, _ = dropout.Procs(t.Cgroup, cg, maxCgroupDepth, maxCgroupDirs, func(pid int) bool {
+		found = t.descends(pid)
+		return !found
+	})
+	return found
 }
 
 // descends - pa run среди предков pid (сам pa run не в счёт: он не в юните ухода).

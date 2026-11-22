@@ -450,3 +450,105 @@ func TestSetCoversAndMatchForOneUnit(t *testing.T) {
 		}
 	}
 }
+
+func procsTree(files map[string]string) fstest.MapFS {
+	m := fstest.MapFS{}
+	for p, c := range files {
+		m[p] = &fstest.MapFile{Data: []byte(c)}
+	}
+	return m
+}
+
+func collectProcs(t *testing.T, fsys fs.FS, dir string, depth, dirs int) (pids []int, cut bool, err error) {
+	t.Helper()
+	cut, err = Procs(fsys, dir, depth, dirs, func(pid int) bool { pids = append(pids, pid); return true })
+	slices.Sort(pids)
+	return pids, cut, err
+}
+
+func TestProcsCountsProcessesOfSliceAndNestedUnits(t *testing.T) {
+	fsys := procsTree(map[string]string{
+		"vpn.slice/cgroup.procs":                  "12\n",
+		"vpn.slice/app-x.scope/cgroup.procs":      "10\n11\n",
+		"vpn.slice/app-y.scope/cgroup.procs":      "",
+		"vpn.slice/in.slice/a.scope/cgroup.procs": "13\n",
+	})
+	pids, cut, err := collectProcs(t, fsys, "vpn.slice", 8, 100)
+	if !slices.Equal(pids, []int{10, 11, 12, 13}) || cut || err != nil {
+		t.Fatalf("pids=%v cut=%v err=%v", pids, cut, err)
+	}
+}
+
+func TestProcsMissingDirIsEmptyNotError(t *testing.T) {
+	pids, cut, err := collectProcs(t, fstest.MapFS{}, "vpn.slice", 8, 100)
+	if len(pids) != 0 || cut || err != nil {
+		t.Fatalf("pids=%v cut=%v err=%v", pids, cut, err)
+	}
+}
+
+func TestProcsCutsAtDirLimitAndDepthLimit(t *testing.T) {
+	files := map[string]string{"s/cgroup.procs": "1\n"}
+	for i := 0; i < 5; i++ {
+		files[fmt.Sprintf("s/u%d/cgroup.procs", i)] = fmt.Sprintf("%d\n", 100+i)
+	}
+	if _, cut, _ := collectProcs(t, procsTree(files), "s", 8, 3); !cut {
+		t.Fatal("каталогов больше предела: cut=false")
+	}
+	if _, cut, _ := collectProcs(t, procsTree(files), "s", 8, 6); cut {
+		t.Fatal("ровно по пределу: cut=true")
+	}
+	deep := procsTree(map[string]string{"s/a/b/c/cgroup.procs": "9\n"})
+	pids, cut, _ := collectProcs(t, deep, "s", 2, 100)
+	if !cut || len(pids) != 0 {
+		t.Fatalf("глубже предела: pids=%v cut=%v, want пусто и cut", pids, cut)
+	}
+	pids, cut, _ = collectProcs(t, deep, "s", 3, 100)
+	if cut || !slices.Equal(pids, []int{9}) {
+		t.Fatalf("ровно по глубине: pids=%v cut=%v", pids, cut)
+	}
+}
+
+func TestProcsVisitFalseStopsAndReadFailureIsReportedWalkContinues(t *testing.T) {
+	fsys := procsTree(map[string]string{"s/cgroup.procs": "1\n2\n3\n", "s/u/cgroup.procs": "4\n"})
+	var seen []int
+	_, _ = Procs(fsys, "s", 8, 100, func(pid int) bool { seen = append(seen, pid); return pid < 2 })
+	if !slices.Equal(seen, []int{1, 2}) {
+		t.Fatalf("seen=%v, want остановка после false", seen)
+	}
+	bad := faultFS{FS: fsys, fail: map[string]error{"s/cgroup.procs": fs.ErrPermission}}
+	pids, _, err := collectProcs(t, bad, "s", 8, 100)
+	if !errors.Is(err, fs.ErrPermission) || !slices.Equal(pids, []int{4}) {
+		t.Fatalf("pids=%v err=%v, want EACCES и обход вложенных", pids, err)
+	}
+}
+
+func TestSearchUserWalksThenFindsOnlyWhenLoggedIn(t *testing.T) {
+	groups := []string{"vpn"}
+	list := func() ([]userunit.DropIn, error) {
+		return []userunit.DropIn{own("app-paapp@.service.d", "vpn")}, nil
+	}
+	got := SearchUser(tree("app.slice/app-paapp-1.scope"), 1000, groups, list)
+	if !got.LoggedIn || !got.Complete || len(got.Found) != 1 || got.Found[0].Unit != "app-paapp-1.scope" || got.Found[0].Prefix == "" {
+		t.Fatalf("%+v", got)
+	}
+	called := false
+	out := SearchUser(fstest.MapFS{}, 1000, groups, func() ([]userunit.DropIn, error) { called = true; return nil, nil })
+	if out.LoggedIn || called || len(out.Found) != 0 || !out.Complete {
+		t.Fatalf("не вошёл: %+v called=%v", out, called)
+	}
+}
+
+func TestSearchUserListFailureIsKeptAndMakesIncomplete(t *testing.T) {
+	boom := errors.New("нет каталога")
+	got := SearchUser(tree("app.slice/app-paapp-1.scope"), 1000, []string{"vpn"}, func() ([]userunit.DropIn, error) { return nil, boom })
+	if !errors.Is(got.ListErr, boom) || got.Complete || len(got.Found) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestSearchUserCutAndWalkErrorPassThrough(t *testing.T) {
+	got := SearchUser(faultFS{FS: tree("app.slice/x.scope"), fail: map[string]error{root + "/app.slice": fs.ErrPermission}}, 1000, []string{"vpn"}, func() ([]userunit.DropIn, error) { return nil, nil })
+	if got.Err == nil || got.ErrCount == 0 || got.Complete {
+		t.Fatalf("%+v", got)
+	}
+}

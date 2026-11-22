@@ -76,21 +76,29 @@ type Mode struct {
 
 // Run сводит систему к конфигу (apply) или к снимку последнего применённого (Mode.Restore); результат - код возврата: 0 - всё применено, 1 - часть не применена, 3 - ошибка конфига, 4 - нет root.
 func Run(ctx context.Context, d Deps, p Paths, mode Mode) int {
-	r := &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}, walked: map[uint32]bool{}, deferred: map[uint32]bool{}, wants: map[uint32]map[string]appbind.Dir{}, appsLeft: map[string]map[uint32]bool{}}
+	r := newRun(ctx, d, p, mode)
 	defer r.closeManagers()
-	code := r.execute()
+	return r.report(r.execute())
+}
+
+func newRun(ctx context.Context, d Deps, p Paths, mode Mode) *run {
+	return &run{ctx: ctx, d: d, p: p, mode: mode, managers: map[uint32]managerSlot{}, walked: map[uint32]bool{}, deferred: map[uint32]bool{}, wants: map[uint32]map[string]appbind.Dir{}, appsLeft: map[string]map[uint32]bool{}}
+}
+
+// report печатает итог запуска (изменения либо «изменений нет») и возвращает код как есть.
+func (r *run) report(code int) int {
 	switch {
-	case mode.Restore:
+	case r.mode.Restore:
 		for _, c := range r.changes {
-			_, _ = fmt.Fprintln(d.Stdout, r.prefix(journalNotice)+c)
+			_, _ = fmt.Fprintln(r.d.Stdout, r.prefix(journalNotice)+c)
 		}
 	case len(r.changes) > 0:
-		_, _ = fmt.Fprintln(d.Stdout, "изменения:")
+		_, _ = fmt.Fprintln(r.d.Stdout, "изменения:")
 		for _, c := range r.changes {
-			_, _ = fmt.Fprintln(d.Stdout, "  "+c)
+			_, _ = fmt.Fprintln(r.d.Stdout, "  "+c)
 		}
 	case code == CodeOK:
-		_, _ = fmt.Fprintln(d.Stdout, "изменений нет")
+		_, _ = fmt.Fprintln(r.d.Stdout, "изменений нет")
 	}
 	return code
 }
@@ -191,6 +199,11 @@ func (r *run) apply() int {
 		return CodePartial
 	}
 	defer unlock()
+	return r.applyConfig(cfg)
+}
+
+// applyConfig приводит систему к проверенному конфигу; блокировка состояния уже взята вызывающим и держится до возврата.
+func (r *run) applyConfig(cfg config.Config) int {
 	st, err := state.Load(r.p.StateDir)
 	if err != nil {
 		r.logf("состояние: %v", err)

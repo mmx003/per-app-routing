@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -11,21 +12,24 @@ import (
 )
 
 type calls struct {
-	apply, restore, close, trigger, run int
-	runArgs                             []string
-	mode                                apply.Mode
-	uid                                 uint32
-	action                              string
-	code                                int
+	apply, restore, close, trigger, run, ui, stdin int
+	expect                                         string
+	runArgs                                        []string
+	mode                                           apply.Mode
+	uid                                            uint32
+	action                                         string
+	code                                           int
 }
 
 func (k *calls) commands() commands {
 	return commands{
-		run:     func(_ context.Context, a []string) int { k.run++; k.runArgs = a; return k.code },
-		apply:   func(context.Context) int { k.apply++; return k.code },
-		restore: func(_ context.Context, m apply.Mode) int { k.restore++; k.mode = m; return k.code },
-		close:   func(uid uint32) int { k.close++; k.uid = uid; return k.code },
-		trigger: func(_ context.Context, a string) int { k.trigger++; k.action = a; return k.code },
+		run:        func(_ context.Context, a []string) int { k.run++; k.runArgs = a; return k.code },
+		apply:      func(context.Context) int { k.apply++; return k.code },
+		ui:         func(io.Writer) int { k.ui++; return k.code },
+		applyStdin: func(_ context.Context, e string) int { k.stdin++; k.expect = e; return k.code },
+		restore:    func(_ context.Context, m apply.Mode) int { k.restore++; k.mode = m; return k.code },
+		close:      func(uid uint32) int { k.close++; k.uid = uid; return k.code },
+		trigger:    func(_ context.Context, a string) int { k.trigger++; k.action = a; return k.code },
 	}
 }
 
@@ -75,14 +79,17 @@ func TestRunRestoreForms(t *testing.T) {
 }
 
 func TestRunUnknownCommandPrintsUsageWithAllCommands(t *testing.T) {
-	bad := [][]string{nil, {"rebuild"}, {"apply", "--dry"}, {"version", "x"},
+	sum := strings.Repeat("ab", 32)
+	bad := [][]string{{"rebuild"}, {"apply", "--dry"}, {"version", "x"},
+		{"apply", "--from-stdin"}, {"apply", "--expect", "none"}, {"apply", "--from-stdin", "--expect", "xyz"}, {"apply", "--from-stdin", "--expect", sum[:63]},
+		{"apply", "--from-stdin", "--expect", sum + "0"}, {"apply", "--from-stdin", "--expect", "none", "extra"}, {"apply", "--from-stdin", "--expect"},
 		{"restore", "--close"}, {"restore", "--uid", "x"}, {"restore", "--uid", "-1"}, {"restore", "--uid", "99999999999"},
 		{"restore", "extra"}, {"restore", "--trigger", "up", "--uid", "1"}, {"restore", "--trigger", "up", "--close"}, {"restore", "--nope"}}
 	for _, args := range bad {
 		var errw bytes.Buffer
 		k := &calls{}
 		code := run(args, &bytes.Buffer{}, &errw, k.commands())
-		if code != 2 || k.apply+k.restore+k.close+k.trigger+k.run != 0 {
+		if code != 2 || k.apply+k.restore+k.close+k.trigger+k.run+k.ui+k.stdin != 0 {
 			t.Fatalf("%v: код %d, вызовы %+v", args, code, k)
 		}
 		for _, w := range []string{"version", "run", "apply", "restore"} {
@@ -101,6 +108,46 @@ func TestRunPassesEverythingAfterRunToPaRun(t *testing.T) {
 		}
 		if k.apply+k.restore+k.close+k.trigger != 0 {
 			t.Fatalf("%v: вызвана не та подкоманда: %+v", args, k)
+		}
+	}
+}
+
+func TestRunWithoutArgumentsOpensInterface(t *testing.T) {
+	k := &calls{code: 5}
+	if code := run(nil, &bytes.Buffer{}, &bytes.Buffer{}, k.commands()); code != 5 || k.ui != 1 || k.apply+k.stdin != 0 {
+		t.Fatalf("код %d, вызовы %+v", code, k)
+	}
+}
+
+func TestUIGateRefusesRootBeforeTerminalAndNonTerminalWithUsage(t *testing.T) {
+	const sudoText = "pa: запускайте без sudo: права запросятся при применении"
+	for _, c := range []struct {
+		uid  int
+		tty  bool
+		ok   bool
+		want string
+	}{
+		{0, true, false, sudoText},
+		{0, false, false, sudoText},
+		{1000, false, false, usage},
+		{1000, true, true, ""},
+	} {
+		var w bytes.Buffer
+		code, ok := uiGate(c.uid, c.tty, &w)
+		if ok != c.ok || (!ok && code != 2) || strings.TrimSpace(w.String()) != c.want {
+			t.Errorf("%+v: код %d ok %v вывод %q", c, code, ok, w.String())
+		}
+	}
+}
+
+func TestRunApplyFromStdinPassesExpectAndCode(t *testing.T) {
+	sum := strings.Repeat("aB", 32)
+	for _, e := range []string{"none", "NONE", sum} {
+		for _, args := range [][]string{{"apply", "--from-stdin", "--expect", e}, {"apply", "--expect", e, "--from-stdin"}, {"apply", "--from-stdin", "--expect=" + e}} {
+			k := &calls{code: 3}
+			if code := run(args, &bytes.Buffer{}, &bytes.Buffer{}, k.commands()); code != 3 || k.stdin != 1 || k.expect != e || k.apply != 0 {
+				t.Fatalf("%v: код %d, вызовы %+v", args, code, k)
+			}
 		}
 	}
 }

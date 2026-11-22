@@ -19,8 +19,10 @@
 
 - `.cyborg/passport/` — Паспорт продукта «Зачем и для кого» — источник, из которого перенесены BRD и ADR корпуса
 - `docs/` — Корпус документации: BRD продукта, ADR, счётчики номеров; пути по ключам .docs_layout
-- `cmd/pa/` — команда утилиты (`version`, `run`, `apply`); `cmd/pa-nftprobe/` — живая проверка правил nftables (root); `cmd/pa-applyprobe/` — `apply` с выходами из аргументов для пробы `docs/04-verification/probes/apply-check.sh` (root)
+- `cmd/pa/` — команда утилиты (без аргументов - интерфейс, `version`, `run`, `apply`, `apply --from-stdin --expect`); `cmd/pa-nftprobe/` — живая проверка правил nftables (root); `cmd/pa-applyprobe/` — `apply` с выходами из аргументов для пробы `docs/04-verification/probes/apply-check.sh` (root)
 - `internal/apply/` — `pa apply`: фазы приведения системы к конфигу и порядок без утечки (config.md, ADR-0001..0003)
+- `internal/tui/` — интерфейс `pa` без аргументов (Bubble Tea, ADR-0005): экраны, мастер, запуск одного `sudo pa apply --from-stdin`; систему не меняет
+- `internal/draft/` — черновик правок конфига поверх файла, построчная запись с сохранением чужих групп, отчёт «что изменится»
 - `internal/config/` — разбор и проверка `/etc/per-app-routing/config.yaml`; формат — `docs/03-architecture/design/config.md`
 - `internal/state/` — выбор и хранение таблиц, меток и приоритетов групп (`/var/lib/per-app-routing`)
 - `internal/route/` — таблица группы по намерению и `ip rule` через netlink

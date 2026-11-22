@@ -168,7 +168,7 @@ type Paths struct {
 // DefaultPaths - пути установленной утилиты.
 func DefaultPaths() Paths {
 	return Paths{
-		Config: "/etc/per-app-routing/config.yaml", StateDir: "/var/lib/per-app-routing", RtTablesRoot: "/",
+		Config: config.DefaultPath, StateDir: "/var/lib/per-app-routing", RtTablesRoot: "/",
 		SystemDir: "/etc/systemd/system", DispatcherDir: "/etc/NetworkManager/dispatcher.d", RunDir: "/run/per-app-routing",
 	}
 }

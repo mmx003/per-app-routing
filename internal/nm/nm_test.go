@@ -1,6 +1,7 @@
 package nm
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -139,5 +140,81 @@ func TestReadResolvesWireGuardExitWithoutReadingWireGuardInterface(t *testing.T)
 	got := resolve([]string{"pa-vpn"}, acs, devs)
 	if e := got["pa-vpn"]; !e.Active || e.Iface != "wg0" {
 		t.Fatalf("pa-vpn = %+v, want активный wg0", e)
+	}
+}
+
+func profileSettings(id, uuid string) map[string]map[string]dbus.Variant {
+	return map[string]map[string]dbus.Variant{"connection": {"id": v(id), "uuid": v(uuid), "type": v("wireguard")}}
+}
+
+// profilesFake - шина с двумя профилями; активное соединение (activated) идёт по первому, по второму соединение ещё поднимается.
+func profilesFake(listErr error) (callFunc, getAllFunc) {
+	p1, p2 := op("Settings/1"), op("Settings/2")
+	call := func(path dbus.ObjectPath, iface, method string, store any) error {
+		switch {
+		case method == "ListConnections" && iface == ifSettings && path == settingsObj:
+			if listErr != nil {
+				return listErr
+			}
+			*store.(*[]dbus.ObjectPath) = []dbus.ObjectPath{p1, p2}
+		case method == "GetSettings" && iface == ifProfile && path == p1:
+			*store.(*map[string]map[string]dbus.Variant) = profileSettings("pa-vpn", "u1")
+		case method == "GetSettings" && iface == ifProfile && path == p2:
+			*store.(*map[string]map[string]dbus.Variant) = profileSettings("Office VPN", "u2")
+		default:
+			return fmt.Errorf("неожиданный вызов %s %s.%s", path, iface, method)
+		}
+		return nil
+	}
+	getAll := func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
+		switch {
+		case path == managerObj && iface == ifManager:
+			return map[string]dbus.Variant{"ActiveConnections": v([]dbus.ObjectPath{op("ActiveConnection/1"), op("ActiveConnection/2")})}, nil
+		case path == op("ActiveConnection/1"):
+			return map[string]dbus.Variant{"Id": v("pa-vpn"), "State": v(uint32(2)), "Connection": v(p1)}, nil
+		case path == op("ActiveConnection/2"):
+			return map[string]dbus.Variant{"Id": v("Office VPN"), "State": v(uint32(1)), "Connection": v(p2)}, nil
+		}
+		return nil, fmt.Errorf("неожиданное чтение %s %s", path, iface)
+	}
+	return call, getAll
+}
+
+func TestProfilesListsSavedProfilesAndMarksOnlyActivatedByConnectionPath(t *testing.T) {
+	got, err := profiles(profilesFake(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Profile{{Name: "pa-vpn", UUID: "u1", Path: op("Settings/1"), Active: true}, {Name: "Office VPN", UUID: "u2", Path: op("Settings/2")}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("profiles = %+v, want %+v", got, want)
+	}
+}
+
+func TestProfilesErrorsAreWholeSnapshotErrors(t *testing.T) {
+	boom := errors.New("шина молчит")
+	if _, err := profiles(profilesFake(boom)); !errors.Is(err, boom) {
+		t.Fatalf("ListConnections: %v, want ошибку шины", err)
+	}
+	call, getAll := profilesFake(nil)
+	failOne := func(path dbus.ObjectPath, iface, method string, store any) error {
+		if method == "GetSettings" && path == op("Settings/2") {
+			return boom
+		}
+		return call(path, iface, method, store)
+	}
+	if got, err := profiles(failOne, getAll); !errors.Is(err, boom) || got != nil {
+		t.Fatalf("профиль не прочитан: %v %v, want ошибка целиком", got, err)
+	}
+	failAll := func(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) { return nil, boom }
+	if _, err := profiles(call, failAll); !errors.Is(err, boom) {
+		t.Fatalf("менеджер: %v", err)
+	}
+}
+
+func TestParseActiveReadsConnectionPath(t *testing.T) {
+	ac := parseActive(map[string]dbus.Variant{"Id": v("x"), "Connection": v(op("Settings/7"))})
+	if ac.Profile != op("Settings/7") {
+		t.Fatalf("Profile = %q", ac.Profile)
 	}
 }

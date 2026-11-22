@@ -10,6 +10,9 @@ import (
 type Fields struct {
 	Exec            string // значение после снятия escape-последовательностей строки; пусто - ключа нет
 	Hidden          bool
+	Name            string // ключ Name без локали (Name[ru] не заменяет); пусто - ключа нет
+	Type            string
+	NoDisplay       bool
 	DBusActivatable bool
 	XFlatpak        string
 	SnapInstance    string // X-SnapInstanceName
@@ -47,6 +50,16 @@ func ParseEntry(data []byte) Fields {
 			}
 		case "Hidden":
 			f.Hidden = v == "true"
+		case "NoDisplay":
+			f.NoDisplay = v == "true"
+		case "Name":
+			if f.Name == "" {
+				f.Name = unescape(v)
+			}
+		case "Type":
+			if f.Type == "" {
+				f.Type = v
+			}
 		case "DBusActivatable":
 			f.DBusActivatable = v == "true"
 		case "X-Flatpak":

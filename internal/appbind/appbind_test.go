@@ -375,3 +375,26 @@ func TestComputePrefixUsesNeighborIDOnlyWhenScanSucceeded(t *testing.T) {
 		t.Fatalf("id из apps при неудавшемся поиске отклонён: %v", p.Rejected)
 	}
 }
+
+func TestPlanWarningsNamesConflictsOncePerGroupSetAndRejectedPrefixes(t *testing.T) {
+	p := Plan{
+		Conflicts: []Conflict{
+			{Dir: "d1", Groups: []string{"a", "b"}, Apps: []string{"x"}},
+			{Dir: "d2", Groups: []string{"a", "b"}, Apps: []string{"x", "y"}},
+			{Dir: "d3", Groups: []string{"c", "d"}, Apps: []string{"z"}, Prefix: true},
+		},
+		Rejected: []Rejected{{"vpn", "app-bad-"}},
+	}
+	got := p.Warnings("alice")
+	want := []string{
+		"пользователь alice: группы a, b делят исполняемый файл (приложения x, y): drop-in не записан ни одной группе, каталогов 2",
+		"пользователь alice: группы c, d претендуют на один каталог drop-in через prefixes или apps (приложения z): drop-in не записан ни одной группе, каталогов 1",
+		"пользователь alice: группа vpn: префикс \"app-bad-\" не содержит целым компонентом id из apps группы или соседа по исполняемому файлу: drop-in не записан",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
+	}
+	if len((Plan{}).Warnings("alice")) != 0 {
+		t.Fatal("пустой план без предупреждений")
+	}
+}

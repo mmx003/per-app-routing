@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/user"
 	"regexp"
@@ -16,6 +17,9 @@ import (
 
 	"per-app-routing/internal/appbind"
 )
+
+// DefaultPath - путь файла конфига.
+const DefaultPath = "/etc/per-app-routing/config.yaml"
 
 // MaxSize - наибольший размер файла конфига.
 const MaxSize = 1 << 20
@@ -49,9 +53,10 @@ type Config struct {
 
 // User - данные пользователя группы.
 type User struct {
-	UID  uint32
-	GID  uint32
-	Home string
+	UID   uint32
+	GID   uint32
+	Home  string
+	Login string // имя в /etc/passwd: у одного uid их может быть несколько, ищется по uid - первое
 }
 
 // Lookup находит пользователя по имени.
@@ -72,7 +77,10 @@ type Error struct {
 	Line int
 	Col  int
 	Msg  string
+	Err  error
 }
+
+func (e *Error) Unwrap() error { return e.Err }
 
 func (e *Error) Error() string {
 	switch {
@@ -115,42 +123,71 @@ func systemUser(u *user.User, err error) (User, error) {
 	if err != nil {
 		return User{}, fmt.Errorf("gid %q: %w", u.Gid, err)
 	}
-	return User{UID: uint32(uid), GID: uint32(gid), Home: u.HomeDir}, nil
+	return User{UID: uint32(uid), GID: uint32(gid), Home: u.HomeDir, Login: u.Username}, nil
 }
 
-// Load читает файл с проверкой по открытому дескриптору (обычный файл, владелец, права, размер) и разбирает его целиком.
-func Load(path string, o Options) (Config, []error) {
-	f, err := os.Open(path) // #nosec G304 -- путь конфига задаёт вызывающий
+// ReadOptions - условия чтения файла конфига: владелец и запрет симлинка.
+type ReadOptions struct {
+	OwnerUID uint32
+	NoFollow bool // симлинк на месте файла - отказ (так читает и пишет `apply --from-stdin`)
+}
+
+// notExistError - файла конфига нет; Is(fs.ErrNotExist) отличает его от сбоя чтения.
+type notExistError struct{ path string }
+
+func (e *notExistError) Error() string { return "нет конфига " + e.path }
+
+func (e *notExistError) Is(target error) bool { return target == fs.ErrNotExist }
+
+// ReadFile читает файл конфига с проверкой по открытому дескриптору (обычный файл, владелец, права, размер); разбор - Parse.
+func ReadFile(path string, o ReadOptions) ([]byte, error) {
+	flags := os.O_RDONLY
+	if o.NoFollow {
+		flags |= syscall.O_NOFOLLOW | syscall.O_NONBLOCK // NONBLOCK: FIFO на месте файла не повесит open
+	}
+	f, err := os.OpenFile(path, flags, 0) // #nosec G304 -- путь конфига задаёт вызывающий
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Config{}, []error{fmt.Errorf("нет конфига %s", path)}
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, &notExistError{path: path}
+		case o.NoFollow && errors.Is(err, syscall.ELOOP):
+			return nil, &Error{Path: path, Msg: "симлинк: конфиг не перезаписывается"}
 		}
-		return Config{}, []error{&Error{Path: path, Msg: err.Error()}}
+		return nil, &Error{Path: path, Msg: err.Error(), Err: err}
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return Config{}, []error{&Error{Path: path, Msg: err.Error()}}
+		return nil, &Error{Path: path, Msg: err.Error()}
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	switch {
 	case !fi.Mode().IsRegular():
-		return Config{}, []error{&Error{Path: path, Msg: "не обычный файл"}}
+		return nil, &Error{Path: path, Msg: "не обычный файл"}
 	case !ok:
-		return Config{}, []error{&Error{Path: path, Msg: "нет данных о владельце файла"}}
+		return nil, &Error{Path: path, Msg: "нет данных о владельце файла"}
 	case st.Uid != o.OwnerUID:
-		return Config{}, []error{&Error{Path: path, Msg: fmt.Sprintf("владелец файла uid %d, нужен uid %d", st.Uid, o.OwnerUID)}}
+		return nil, &Error{Path: path, Msg: fmt.Sprintf("владелец файла uid %d, нужен uid %d", st.Uid, o.OwnerUID)}
 	case fi.Mode().Perm()&0o022 != 0:
-		return Config{}, []error{&Error{Path: path, Msg: fmt.Sprintf("права %04o: запись для группы и остальных запрещена", fi.Mode().Perm())}}
+		return nil, &Error{Path: path, Msg: fmt.Sprintf("права %04o: запись для группы и остальных запрещена", fi.Mode().Perm())}
 	case fi.Size() > MaxSize:
-		return Config{}, []error{&Error{Path: path, Msg: fmt.Sprintf("размер больше %d байт", MaxSize)}}
+		return nil, &Error{Path: path, Msg: fmt.Sprintf("размер больше %d байт", MaxSize)}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxSize+1))
 	if err != nil {
-		return Config{}, []error{&Error{Path: path, Msg: err.Error()}}
+		return nil, &Error{Path: path, Msg: err.Error()}
 	}
 	if len(data) > MaxSize {
-		return Config{}, []error{&Error{Path: path, Msg: fmt.Sprintf("размер больше %d байт", MaxSize)}}
+		return nil, &Error{Path: path, Msg: fmt.Sprintf("размер больше %d байт", MaxSize)}
+	}
+	return data, nil
+}
+
+// Load читает файл (ReadFile) и разбирает его целиком.
+func Load(path string, o Options) (Config, []error) {
+	data, err := ReadFile(path, ReadOptions{OwnerUID: o.OwnerUID})
+	if err != nil {
+		return Config{}, []error{err}
 	}
 	lookup := o.Lookup
 	if lookup == nil {

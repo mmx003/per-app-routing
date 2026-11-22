@@ -13,6 +13,7 @@ import (
 	"per-app-routing/internal/config"
 	"per-app-routing/internal/dropout"
 	"per-app-routing/internal/state"
+	"per-app-routing/internal/userunit"
 )
 
 // Потолки сообщений о выпавших (цель dropout-search): строки журнала за проход и уведомления за проход - каждый вместе с «и ещё N».
@@ -81,26 +82,20 @@ func (d Deps) searchDropouts(groups []config.Group) dropSearch {
 		slices.Sort(names)
 		user, home := list[0].User, list[0].Home
 		s.users = append(s.users, uid)
-		tree := dropout.Walk(d.Cgroup, uid, names)
-		if tree.Err != nil {
-			s.failures = append(s.failures, fmt.Sprintf("пользователь %s: чтение cgroup: %v (сбоев %d)", user, tree.Err, tree.ErrCount))
+		r := dropout.SearchUser(d.Cgroup, uid, names, func() ([]userunit.DropIn, error) { return d.DropIns.List(home, uid) })
+		if r.Err != nil {
+			s.failures = append(s.failures, fmt.Sprintf("пользователь %s: чтение cgroup: %v (сбоев %d)", user, r.Err, r.ErrCount))
 		}
-		if tree.Cut != "" {
-			s.cuts = append(s.cuts, fmt.Sprintf("пользователь %s: обход cgroup оборван (%s): названо найденное до обрыва", user, tree.Cut))
+		if r.Cut != "" {
+			s.cuts = append(s.cuts, fmt.Sprintf("пользователь %s: обход cgroup оборван (%s): названо найденное до обрыва", user, r.Cut))
 		}
-		ok := tree.Complete()
-		if tree.LoggedIn {
-			dropIns, err := d.DropIns.List(home, uid)
-			if err != nil {
-				s.failures = append(s.failures, fmt.Sprintf("пользователь %s: drop-in приложений: %v", user, err))
-				ok = false
-			} else {
-				for _, f := range dropout.Find(dropout.NewSet(dropIns, names), tree.Units, names) {
-					s.found = append(s.found, dropFinding{user: user, uid: uid, Dropout: f})
-				}
-			}
+		if r.ListErr != nil {
+			s.failures = append(s.failures, fmt.Sprintf("пользователь %s: drop-in приложений: %v", user, r.ListErr))
 		}
-		s.complete[uid] = ok
+		for _, f := range r.Found {
+			s.found = append(s.found, dropFinding{user: user, uid: uid, Dropout: f})
+		}
+		s.complete[uid] = r.Complete
 	}
 	return s
 }

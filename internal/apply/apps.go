@@ -6,7 +6,6 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"per-app-routing/internal/appbind"
 	"per-app-routing/internal/config"
@@ -69,7 +68,6 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 		r.info("%s", n)
 	}
 	r.warnConflicts(user, plan)
-	r.warnRejected(user, plan)
 	if scanned {
 		r.warnApps(groups, plan, idx)
 	}
@@ -154,44 +152,10 @@ func (r *run) syncEnvFile(uid, gid uint32, home, who string, want envWant) bool 
 	return false
 }
 
+// warnConflicts - предупреждения плана: общий каталог нескольких групп и префиксы без id набора (тексты - appbind.Plan.Warnings).
 func (r *run) warnConflicts(user string, p appbind.Plan) {
-	type shared struct {
-		groups string
-		apps   []string
-		dirs   int
-		prefix bool
-	}
-	by := map[string]*shared{}
-	for _, c := range p.Conflicts {
-		key := strings.Join(c.Groups, ", ")
-		s := by[key]
-		if s == nil {
-			s = &shared{groups: key}
-			by[key] = s
-		}
-		s.dirs++
-		s.prefix = s.prefix || c.Prefix
-		for _, a := range c.Apps {
-			if !slices.Contains(s.apps, a) {
-				s.apps = append(s.apps, a)
-			}
-		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(by)) {
-		s := by[key]
-		slices.Sort(s.apps)
-		if s.prefix {
-			r.warnf("пользователь %s: группы %s претендуют на один каталог drop-in через prefixes или apps (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs)
-			continue
-		}
-		r.warnf("пользователь %s: группы %s делят исполняемый файл (приложения %s): drop-in не записан ни одной группе, каталогов %d", user, s.groups, strings.Join(s.apps, ", "), s.dirs)
-	}
-}
-
-// warnRejected - префикс, в имени которого нет целым компонентом ни одного id набора группы, не пишется: каталог вроде app-gnome-.scope.d увёл бы в группу все приложения оболочки. Группа без apps префиксов не получает.
-func (r *run) warnRejected(user string, p appbind.Plan) {
-	for _, x := range p.Rejected {
-		r.warnf("пользователь %s: группа %s: префикс %q не содержит целым компонентом id из apps группы или соседа по исполняемому файлу: drop-in не записан", user, x.Group, x.Prefix)
+	for _, w := range p.Warnings(user) {
+		r.warnf("%s", w)
 	}
 }
 
@@ -425,28 +389,12 @@ func (r *run) reloadAfterSweep(uid uint32) {
 
 // warnRunning: приложение набора уже запущено вне slice группы - drop-in действует только на новые юниты.
 func (r *run) warnRunning(m Manager, p *appsPlan) {
-	type owner struct{ group, app string }
-	owners := map[userunit.UnitPrefix]owner{}
-	for _, name := range slices.Sorted(maps.Keys(p.plan.Want)) {
-		w := p.plan.Want[name]
-		if p.prot[w.Group] {
-			continue
-		}
-		prefix, typ := appbind.UnitPrefix(name)
-		owners[userunit.UnitPrefix{Prefix: prefix, Type: typ}] = owner{w.Group, w.App}
-	}
-	if len(owners) == 0 {
-		return
-	}
-	units, err := m.Units(r.ctx, slices.Collect(maps.Keys(owners)))
+	out, err := userunit.RunningOutside(r.ctx, m.Units, p.plan.Want, p.prot)
 	if err != nil {
 		r.info("список юнитов пользователя %s: %v", p.user, err)
 		return
 	}
-	for _, u := range units {
-		o := owners[u.Prefix]
-		if u.Slice != o.group+".slice" {
-			r.info("закройте %s полностью и запустите заново: %s работает вне группы %s", o.app, u.Name, o.group)
-		}
+	for _, o := range out {
+		r.info("закройте %s полностью и запустите заново: %s работает вне группы %s", o.App, o.Unit, o.Group)
 	}
 }

@@ -2,9 +2,11 @@ package config
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"per-app-routing/internal/appbind"
@@ -221,6 +223,56 @@ func TestLoadMissingAndOversizeAndNotRegular(t *testing.T) {
 	}
 	if _, errs := Load(t.TempDir(), o); len(errs) != 1 || !strings.Contains(errs[0].Error(), "не обычный файл") {
 		t.Fatalf("каталог: %v", errs)
+	}
+}
+
+func TestReadFileNoFollowRefusesSymlinkLoadFollowsIt(t *testing.T) {
+	p := writeCfg(t, 0o644, okBody)
+	link := filepath.Join(t.TempDir(), "link.yaml")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса неотрицателен
+	if _, err := ReadFile(link, ReadOptions{OwnerUID: uid, NoFollow: true}); err == nil || !strings.Contains(err.Error(), "симлинк") {
+		t.Fatalf("NoFollow по симлинку: %v, want отказ «симлинк»", err)
+	}
+	data, err := ReadFile(link, ReadOptions{OwnerUID: uid})
+	if err != nil || string(data) != okBody {
+		t.Fatalf("без NoFollow: %q %v, want чтение цели", data, err)
+	}
+	data, err = ReadFile(p, ReadOptions{OwnerUID: uid, NoFollow: true})
+	if err != nil || string(data) != okBody {
+		t.Fatalf("обычный файл с NoFollow: %q %v", data, err)
+	}
+}
+
+func TestReadFileMissingIsNotExistAndChecksModeOwnerAndFIFO(t *testing.T) {
+	uid := uint32(os.Getuid()) // #nosec G115 -- uid процесса неотрицателен
+	for _, nf := range []bool{false, true} {
+		o := ReadOptions{OwnerUID: uid, NoFollow: nf}
+		if _, err := ReadFile(filepath.Join(t.TempDir(), "none.yaml"), o); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "нет конфига ") {
+			t.Fatalf("нет файла (NoFollow=%v): %v", nf, err)
+		}
+		if _, err := ReadFile(writeCfg(t, 0o664, okBody), o); err == nil || !strings.Contains(err.Error(), "запись для группы") {
+			t.Fatalf("права 0664 (NoFollow=%v): %v", nf, err)
+		}
+		if _, err := ReadFile(writeCfg(t, 0o644, okBody), ReadOptions{OwnerUID: uid + 1, NoFollow: nf}); err == nil || !strings.Contains(err.Error(), "владелец файла") {
+			t.Fatalf("чужой владелец (NoFollow=%v): %v", nf, err)
+		}
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(fifo, ReadOptions{OwnerUID: uid, NoFollow: true}); err == nil || !strings.Contains(err.Error(), "не обычный файл") {
+		t.Fatalf("FIFO: %v, want отказ без зависания open", err)
+	}
+}
+
+func TestSystemLookupUIDFillsLogin(t *testing.T) {
+	u, err := SystemLookupUID(0)
+	if err != nil || u.Login != "root" {
+		t.Fatalf("uid 0: %+v %v, want Login=root", u, err)
 	}
 }
 
@@ -448,6 +500,22 @@ func TestCheckGroupName(t *testing.T) {
 	} {
 		if err := CheckGroupName(name); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v, want %q", name, err, want)
+		}
+	}
+}
+
+func TestReadFileUnreadableKeepsPermissionCause(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root читает любой файл")
+	}
+	p := writeCfg(t, 0o644, okBody)
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, nf := range []bool{false, true} {
+		_, err := ReadFile(p, ReadOptions{OwnerUID: uint32(os.Getuid()), NoFollow: nf}) // #nosec G115 -- uid неотрицателен
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("NoFollow=%v: %v не отдаёт fs.ErrPermission", nf, err)
 		}
 	}
 }

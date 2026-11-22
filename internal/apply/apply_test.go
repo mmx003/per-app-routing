@@ -386,7 +386,7 @@ func TestProductCodeDoesNotSpawnProcesses(t *testing.T) {
 			if d.IsDir() && d.Name() == "netnstest" {
 				return filepath.SkipDir
 			}
-			if filepath.ToSlash(path) == "../../internal/grouprun/run.go" { // pa run запускает systemd-run; остальной пакет процессов не порождает
+			if p := filepath.ToSlash(path); p == "../../internal/grouprun/run.go" || p == "../../internal/tui/sudo.go" { // pa run запускает systemd-run, интерфейс - один sudo pa apply
 				return nil
 			}
 			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {

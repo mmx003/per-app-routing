@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"per-app-routing/internal/appbind"
@@ -117,6 +118,73 @@ func (w *walker) dir(path, top string, depth int) {
 			w.dir(path+"/"+name, t, depth+1)
 		}
 	}
+}
+
+// UserSearch - итог поиска выпавших у одного пользователя.
+type UserSearch struct {
+	Found    []Dropout
+	Cut      string // обход cgroup оборван пределом: причина
+	Err      error  // первый сбой чтения cgroup
+	ErrCount int
+	ListErr  error // сбой чтения drop-in: выпавших не искали
+	LoggedIn bool
+	Complete bool // дерево обойдено целиком и drop-in прочитаны: юнита, которого в итоге нет, больше нет
+}
+
+// SearchUser ищет выпавших у пользователя: обход cgroup, затем (пользователь вошёл) действующие drop-in утилиты по его группам и сверка юнитов с ними. Только читает; сообщённое и уведомления - дело вызывающего.
+func SearchUser(cg fs.FS, uid uint32, groups []string, list func() ([]userunit.DropIn, error)) UserSearch {
+	tree := Walk(cg, uid, groups)
+	s := UserSearch{Cut: tree.Cut, Err: tree.Err, ErrCount: tree.ErrCount, LoggedIn: tree.LoggedIn, Complete: tree.Complete()}
+	if !tree.LoggedIn {
+		return s
+	}
+	dropIns, err := list()
+	if err != nil {
+		s.ListErr, s.Complete = err, false
+		return s
+	}
+	s.Found = Find(NewSet(dropIns, groups), tree.Units, groups)
+	return s
+}
+
+// Procs обходит cgroup.procs каталога и вложенных каталогов (глубина не больше maxDepth, каталогов не больше maxDirs) и зовёт visit по каждому pid; false из visit останавливает обход. cut - обход оборван пределом, есть непрочитанные каталоги; err - первый сбой чтения, кроме «каталога нет» (он считается пустым). Только читает.
+func Procs(fsys fs.FS, dir string, maxDepth, maxDirs int, visit func(pid int) bool) (cut bool, err error) {
+	dirs := 0
+	var walk func(dir string, depth int) bool
+	walk = func(dir string, depth int) bool {
+		dirs++
+		data, rerr := fs.ReadFile(fsys, dir+"/cgroup.procs")
+		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) && err == nil {
+			err = rerr
+		}
+		for _, f := range strings.Fields(string(data)) {
+			if pid, aerr := strconv.Atoi(f); aerr == nil && !visit(pid) {
+				return false
+			}
+		}
+		ents, rerr := fs.ReadDir(fsys, dir)
+		if rerr != nil {
+			if !errors.Is(rerr, fs.ErrNotExist) && err == nil {
+				err = rerr
+			}
+			return true
+		}
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			if depth >= maxDepth || dirs >= maxDirs {
+				cut = true
+				continue
+			}
+			if !walk(dir+"/"+e.Name(), depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	walk(strings.Trim(dir, "/"), 0)
+	return cut, err
 }
 
 // Set - что утилита привела к группам у пользователя: id наборов по группам и каталоги drop-in, которые действуют.
