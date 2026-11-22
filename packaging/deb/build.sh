@@ -20,7 +20,17 @@ mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$doc"
 chmod 0755 "$pkg/usr/bin/pa"
 here=$root/packaging/deb
 for s in postinst prerm postrm; do install -m 0755 "$here/$s" "$pkg/DEBIAN/$s"; done
-install -m 0644 "$here/copyright" "$doc/copyright"
+{
+	cat "$here/copyright"
+	(cd "$root" && GOOS=linux GOARCH=$arch GOTOOLCHAIN=${GOTOOLCHAIN:-local} go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/pa) |
+		sort -u | { echo "std@$(cd "$root" && go env GOVERSION) $(cd "$root" && go env GOROOT)"; cat; } |
+		while read -r mod dir; do
+			lic=$(find "$dir" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' \) | LC_ALL=C sort)
+			[ -n "$lic" ] || { echo "build.sh: у $mod нет файла лицензии" >&2; exit 1; }
+			for f in $lic; do printf '\n==== %s: %s ====\n\n' "$mod" "$(basename "$f")"; cat "$f"; done
+		done
+} >"$doc/copyright"
+chmod 0644 "$doc/copyright"
 install -m 0644 "$here/README.Debian" "$doc/README.Debian"
 when=$(date -u -d "@$SOURCE_DATE_EPOCH" -R)
 rev=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)
