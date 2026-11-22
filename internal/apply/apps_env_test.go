@@ -6,10 +6,32 @@ import (
 	"testing"
 
 	"per-app-routing/internal/appbind"
+	"per-app-routing/internal/config"
 	"per-app-routing/internal/nm"
 )
 
 const kdeService = "KDE_APPLICATIONS_AS_SERVICE=1"
+
+// Обход без прохода по юнитам (sweepRest) не знает gid пользователя: даже незащищённая группа с apps не должна дать запись файла режима службы, только удержание.
+func TestEnvHeldOfNeverWrites(t *testing.T) {
+	cases := []struct {
+		name   string
+		groups []*group
+		want   envWant
+	}{
+		{"нет групп", nil, envRemove},
+		{"группа без apps", []*group{{}}, envRemove},
+		{"защищённая группа с apps", []*group{{failed: true, cfg: config.Group{Apps: []string{"a"}}}}, envKeep},
+		{"удержанная группа с apps", []*group{{held: true, cfg: config.Group{Apps: []string{"a"}}}}, envKeep},
+		{"незащищённая группа с apps", []*group{{cfg: config.Group{Apps: []string{"a"}}}}, envKeep},
+		{"без apps и с apps", []*group{{}, {failed: true, cfg: config.Group{Apps: []string{"a"}}}}, envKeep},
+	}
+	for _, c := range cases {
+		if got := envHeldOf(c.groups); got != c.want {
+			t.Errorf("%s: %d, ждали %d", c.name, got, c.want)
+		}
+	}
+}
 
 func TestAppsKDEServiceFileWrittenWithMarkerOnceWithoutReload(t *testing.T) {
 	e := newEnv(t, boundCfg("[discord]"))

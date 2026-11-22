@@ -62,7 +62,7 @@ func (r *run) syncApps(uid uint32, m Manager, home string, gid uint32) (bool, *a
 			r.info("пользователь %s: выйдите из сеанса и войдите снова: KDE начнёт запускать приложения службами (%s в окружении менеджера пользователя ещё нет)", user, appbind.KDEServiceMode)
 		}
 	} else {
-		r.syncEnvFile(uid, gid, home, user, envWantOf(groups))
+		r.syncEnvFile(uid, gid, home, user, envHeldOf(groups))
 	}
 	plan := appbind.Compute(ga, idx)
 	for _, n := range slices.Compact(slices.Sorted(slices.Values(plan.Notes))) {
@@ -102,19 +102,14 @@ const (
 	envRemove                // групп с apps у пользователя нет
 )
 
-// envWantOf - что делать с файлом режима службы KDE по группам пользователя из конфига.
-func envWantOf(groups []*group) envWant {
-	want := envRemove
+// envHeldOf - что делать с файлом режима службы, когда писать его нельзя (syncApps без незащищённой группы, sweepRest без gid пользователя): только envKeep или envRemove, запись - отдельный вызов с envWrite.
+func envHeldOf(groups []*group) envWant {
 	for _, g := range groups {
-		switch {
-		case len(g.cfg.Apps) == 0:
-		case g.failed || g.held:
-			want = envKeep
-		default:
-			return envWrite
+		if len(g.cfg.Apps) > 0 {
+			return envKeep
 		}
 	}
-	return want
+	return envRemove
 }
 
 // syncEnvFile приводит файл режима службы KDE пользователя к желаемому; результат - файл утилиты на месте (записан или уже лежит). Менеджер он не перечитывает: environment.d читается при старте менеджера.
@@ -366,7 +361,7 @@ func (r *run) sweepRest(marksOK bool) {
 			r.reloadAfterSweep(uid)
 		}
 		if !r.walked[uid] {
-			r.syncEnvFile(uid, 0, home, fmt.Sprintf("uid %d", uid), envWantOf(r.groupsOf(uid)))
+			r.syncEnvFile(uid, 0, home, fmt.Sprintf("uid %d", uid), envHeldOf(r.groupsOf(uid)))
 		}
 	}
 }
