@@ -19,8 +19,6 @@ const (
 	uid1000 = uint32(1000)
 )
 
-var userCg = "/" + dropout.CgroupDir(uid1000)
-
 type fakeCgroups struct {
 	cg    map[string]string
 	err   map[string]error
@@ -37,22 +35,25 @@ func (f *fakeCgroups) ControlGroup(_ context.Context, unit string) (string, erro
 
 // world - подставные /proc и /sys/fs/cgroup: процессы с родителями и cgroup юнитов с процессами.
 type world struct {
+	uid    uint32
 	proc   fstest.MapFS
 	cgroup fstest.MapFS
 	mgr    *fakeCgroups
 }
 
 func newWorld() *world {
-	return &world{proc: fstest.MapFS{}, cgroup: fstest.MapFS{}, mgr: &fakeCgroups{cg: map[string]string{}, err: map[string]error{}}}
+	return &world{uid: uid1000, proc: fstest.MapFS{}, cgroup: fstest.MapFS{}, mgr: &fakeCgroups{cg: map[string]string{}, err: map[string]error{}}}
 }
+
+func (w *world) userCg() string { return "/" + dropout.CgroupDir(w.uid) }
 
 func (w *world) proc_(pid, ppid int, comm string) {
 	w.proc[fmt.Sprintf("%d/stat", pid)] = &fstest.MapFile{Data: []byte(fmt.Sprintf("%d (%s) S %d 1 1 0 -1 4194560 0\n", pid, comm, ppid))}
 }
 
-// unit кладёт юнит по пути cgroup (после user@1000.service/) и процессы в него.
+// unit кладёт юнит по пути cgroup (после user@<uid>.service/) и процессы в него.
 func (w *world) unit(name, rel string, pids ...int) {
-	cg := userCg + "/" + rel
+	cg := w.userCg() + "/" + rel
 	w.mgr.cg[name] = cg
 	var b strings.Builder
 	for _, p := range pids {
@@ -65,7 +66,7 @@ func (w *world) tracker(set dropout.Set, groups ...string) *Tracker {
 	if groups == nil {
 		groups = []string{"vpn"}
 	}
-	return &Tracker{Group: "vpn", UID: uid1000, Self: selfPid, Groups: groups, Set: set, Proc: w.proc, Cgroup: w.cgroup, Mgr: w.mgr}
+	return &Tracker{Group: "vpn", UID: w.uid, Self: selfPid, Groups: groups, Set: set, Proc: w.proc, Cgroup: w.cgroup, Mgr: w.mgr}
 }
 
 func ownDropIn(dir, group string) userunit.DropIn {
@@ -94,8 +95,8 @@ func TestTrackerDecidesByWhereTheCommandsDescendantLies(t *testing.T) {
 		{"потомок в cgroup внутри юнита", func(w *world) {
 			w.proc_(5000, selfPid, "c")
 			w.unit(unit, "app.slice/"+unit+"/sub/deep", 5000)
-			w.mgr.cg[unit] = userCg + "/app.slice/" + unit
-			w.cgroup[strings.TrimPrefix(userCg, "/")+"/app.slice/"+unit+"/cgroup.procs"] = &fstest.MapFile{}
+			w.mgr.cg[unit] = w.userCg() + "/app.slice/" + unit
+			w.cgroup[strings.TrimPrefix(w.userCg(), "/")+"/app.slice/"+unit+"/cgroup.procs"] = &fstest.MapFile{}
 		}, true},
 		{"юнит в slice группы запуска", func(w *world) { w.proc_(5000, selfPid, "c"); w.unit(unit, "vpn.slice/"+unit, 5000) }, false},
 		{"юнит в slice другой группы пользователя", func(w *world) { w.proc_(5000, selfPid, "c"); w.unit(unit, "work.slice/"+unit, 5000) }, false},
@@ -288,13 +289,13 @@ func TestTrackerWalkLimits(t *testing.T) {
 		{"глубже предела", func(*world) string { return nest(maxCgroupDepth + 1) }, false},
 		{"в пределе числа каталогов", func(w *world) string {
 			for i := 0; i < maxCgroupDirs-2; i++ {
-				w.cgroup[fmt.Sprintf("%s/%s/a%03d/cgroup.procs", strings.TrimPrefix(userCg, "/"), base, i)] = &fstest.MapFile{}
+				w.cgroup[fmt.Sprintf("%s/%s/a%03d/cgroup.procs", strings.TrimPrefix(w.userCg(), "/"), base, i)] = &fstest.MapFile{}
 			}
 			return base + "/z"
 		}, true},
 		{"за пределом числа каталогов", func(w *world) string {
 			for i := 0; i < maxCgroupDirs; i++ {
-				w.cgroup[fmt.Sprintf("%s/%s/a%03d/cgroup.procs", strings.TrimPrefix(userCg, "/"), base, i)] = &fstest.MapFile{}
+				w.cgroup[fmt.Sprintf("%s/%s/a%03d/cgroup.procs", strings.TrimPrefix(w.userCg(), "/"), base, i)] = &fstest.MapFile{}
 			}
 			return base + "/z"
 		}, false},
@@ -302,10 +303,10 @@ func TestTrackerWalkLimits(t *testing.T) {
 	for _, c := range cases {
 		w := newWorld()
 		w.proc_(5000, selfPid, "c")
-		w.mgr.cg[unit] = userCg + "/" + base
-		w.cgroup[strings.TrimPrefix(userCg, "/")+"/"+base+"/cgroup.procs"] = &fstest.MapFile{}
+		w.mgr.cg[unit] = w.userCg() + "/" + base
+		w.cgroup[strings.TrimPrefix(w.userCg(), "/")+"/"+base+"/cgroup.procs"] = &fstest.MapFile{}
 		rel := c.rel(w)
-		w.cgroup[strings.TrimPrefix(userCg, "/")+"/"+rel+"/cgroup.procs"] = &fstest.MapFile{Data: []byte("5000\n")}
+		w.cgroup[strings.TrimPrefix(w.userCg(), "/")+"/"+rel+"/cgroup.procs"] = &fstest.MapFile{Data: []byte("5000\n")}
 		if _, got := w.tracker(dropout.Set{}).Check(context.Background(), unit); got != c.want {
 			t.Errorf("%s: сообщено %v, want %v", c.name, got, c.want)
 		}
