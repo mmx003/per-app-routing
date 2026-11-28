@@ -37,22 +37,23 @@ func (f *fakeCgroups) ControlGroup(_ context.Context, unit string) (string, erro
 
 // world - подставные /proc и /sys/fs/cgroup: процессы с родителями и cgroup юнитов с процессами.
 type world struct {
+	uid    uint32
 	proc   fstest.MapFS
 	cgroup fstest.MapFS
 	mgr    *fakeCgroups
 }
 
 func newWorld() *world {
-	return &world{proc: fstest.MapFS{}, cgroup: fstest.MapFS{}, mgr: &fakeCgroups{cg: map[string]string{}, err: map[string]error{}}}
+	return &world{uid: uid1000, proc: fstest.MapFS{}, cgroup: fstest.MapFS{}, mgr: &fakeCgroups{cg: map[string]string{}, err: map[string]error{}}}
 }
 
 func (w *world) proc_(pid, ppid int, comm string) {
 	w.proc[fmt.Sprintf("%d/stat", pid)] = &fstest.MapFile{Data: []byte(fmt.Sprintf("%d (%s) S %d 1 1 0 -1 4194560 0\n", pid, comm, ppid))}
 }
 
-// unit кладёт юнит по пути cgroup (после user@1000.service/) и процессы в него.
+// unit кладёт юнит по пути cgroup (после user@<uid>.service/) и процессы в него.
 func (w *world) unit(name, rel string, pids ...int) {
-	cg := userCg + "/" + rel
+	cg := "/" + dropout.CgroupDir(w.uid) + "/" + rel
 	w.mgr.cg[name] = cg
 	var b strings.Builder
 	for _, p := range pids {

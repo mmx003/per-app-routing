@@ -17,6 +17,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"per-app-routing/internal/dropout"
 	"per-app-routing/internal/userunit"
 )
 
@@ -76,21 +77,21 @@ func (m *fakeMgr) Close() { m.closed.Add(1) }
 
 type flagState struct{ err error }
 
-const (
-	selfCgroup  = "/user.slice/user-1000.slice/user@1000.service/app.slice/terminal.scope"
-	scopeCgroup = "/user.slice/user-1000.slice/user@1000.service/vpn.slice/run-r1.scope"
-)
+// Пути cgroup - под менеджером пользователя теста: uid у раннера CI не 1000.
+func selfCgroup(uid uint32) string  { return "/" + dropout.CgroupDir(uid) + "/app.slice/terminal.scope" }
+func scopeCgroup(uid uint32) string { return "/" + dropout.CgroupDir(uid) + "/vpn.slice/run-r1.scope" }
 
 // cgroupProc - /proc с настоящей cgroup у pa run (selfCgroup) и у его дочернего процесса: pid ребёнка заранее не известен; пустая - не читается.
 type cgroupProc struct {
 	fs.FS
 	self    int
+	uid     uint32
 	childCg atomic.Value // string
 }
 
 func (p *cgroupProc) Open(name string) (fs.File, error) {
 	if n, ok := strings.CutSuffix(name, "/cgroup"); ok {
-		cg := selfCgroup
+		cg := selfCgroup(p.uid)
 		if n != strconv.Itoa(p.self) {
 			cg, _ = p.childCg.Load().(string)
 		}
@@ -163,8 +164,9 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, out: &syncBuf{}, errw: &syncBuf{}, home: home, w: newWorld()}
-	e.cg = &cgroupProc{FS: e.w.proc, self: selfPid}
-	e.cg.childCg.Store(scopeCgroup)
+	e.w.uid = uid
+	e.cg = &cgroupProc{FS: e.w.proc, self: selfPid, uid: uid}
+	e.cg.childCg.Store(scopeCgroup(uid))
 	e.stub = writeScript(t, "systemd-run", stubScript)
 	e.marker = e.stub + ".ran"
 	e.mgr = &fakeMgr{
@@ -473,7 +475,7 @@ func TestRunWaitsForCommandAfterSignalIsHandled(t *testing.T) {
 func TestRunLaunchFailureWithMissingFlagIsRefusalNotCommandCode(t *testing.T) {
 	e := newEnv(t)
 	e.d.SystemdRun = writeScript(t, "systemd-run", "#!/bin/sh\necho 'Failed to start transient scope unit: Assertion failed' >&2\nexit 1\n")
-	e.cg.childCg.Store(selfCgroup) // scope не создан: процесс остался в cgroup pa run
+	e.cg.childCg.Store(selfCgroup(e.d.UID)) // scope не создан: процесс остался в cgroup pa run
 	// Флаг был при проверке и пропал до запуска: slice не стартовал.
 	e.d.FlagErr = func(uint32, string) error {
 		if e.flagN.Add(1) == 1 {
