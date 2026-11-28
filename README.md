@@ -20,7 +20,7 @@
 Готовых релизов пока нет: пакет собирается из исходников.
 
 ```sh
-git clone <адрес репозитория> per-app-routing && cd per-app-routing
+git clone https://github.com/mmx003/per-app-routing.git && cd per-app-routing
 sh packaging/deb/build.sh              # dist/per-app-routing_<версия>_amd64.deb; для arm64: build.sh "" arm64
 sudo apt install ./dist/per-app-routing_*_amd64.deb
 pa version
