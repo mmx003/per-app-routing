@@ -418,6 +418,13 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("не дождались: %s", what)
 }
 
+// Без этого цикл заглушки переживает прерванный прогон.
+const parentAlive = "kill -0 $PPID 2>/dev/null"
+
+func untilFile(path string) string {
+	return "echo ready; while [ ! -e " + path + " ] && " + parentAlive + "; do sleep 0.02; done"
+}
+
 // runAsync запускает Run и сообщает код в канал; команда печатает ready и ждёт сигнала.
 func (e *env) runAsync(args ...string) <-chan int {
 	res := make(chan int, 1)
@@ -457,7 +464,7 @@ func TestRunIgnoresInterruptAndQuitAndForwardsTermAndHup(t *testing.T) {
 func TestRunWaitsForCommandAfterSignalIsHandled(t *testing.T) {
 	e := newEnv(t)
 	// Команда перехватывает SIGTERM и выходит позже: pa run не завершается раньше неё и возвращает её код.
-	res := e.runAsync("vpn", "--", "sh", "-c", "trap 'sleep 0.3; exit 5' TERM; echo ready; while :; do sleep 0.05; done")
+	res := e.runAsync("vpn", "--", "sh", "-c", "trap 'sleep 0.3; exit 5' TERM; echo ready; while "+parentAlive+"; do sleep 0.05; done")
 	waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
@@ -494,7 +501,7 @@ func TestRunCommandExitOneAfterGroupClosedDuringRunStaysOne(t *testing.T) {
 	flag := filepath.Join(t.TempDir(), "end")
 	for name, run := range map[string]func(e *env) <-chan int{
 		"команда выходит с 1 сама": func(e *env) <-chan int {
-			res := e.runAsync("vpn", "--", "sh", "-c", "echo ready; while [ ! -e "+flag+" ]; do sleep 0.02; done; exit 1")
+			res := e.runAsync("vpn", "--", "sh", "-c", untilFile(flag)+"; exit 1")
 			waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
 			e.flag.Store(flagState{fs.ErrNotExist})
 			if err := os.WriteFile(flag, nil, 0o600); err != nil {
@@ -503,7 +510,7 @@ func TestRunCommandExitOneAfterGroupClosedDuringRunStaysOne(t *testing.T) {
 			return res
 		},
 		"команда перехватила SIGTERM и вышла с 1": func(e *env) <-chan int {
-			res := e.runAsync("vpn", "--", "sh", "-c", "trap 'exit 1' TERM; echo ready; while :; do sleep 0.02; done")
+			res := e.runAsync("vpn", "--", "sh", "-c", "trap 'exit 1' TERM; echo ready; while "+parentAlive+"; do sleep 0.02; done")
 			waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
 			e.flag.Store(flagState{fs.ErrNotExist})
 			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
@@ -559,7 +566,7 @@ func TestRunKeepsWatchingAfterManagerLimit(t *testing.T) {
 	e.w.proc_(5000, selfPid, "late")
 	e.w.unit(unit, "app.slice/"+unit, 5000)
 	flag := filepath.Join(t.TempDir(), "end")
-	res := e.runAsync("vpn", "--", "sh", "-c", "echo ready; while [ ! -e "+flag+" ]; do sleep 0.02; done")
+	res := e.runAsync("vpn", "--", "sh", "-c", untilFile(flag))
 	waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
 	time.Sleep(3 * managerTimeout)
 	func() {
@@ -676,7 +683,7 @@ func TestRunReportsDepartureOnceWithConfigLine(t *testing.T) {
 	e.w.unit(unit, "app.slice/"+unit, 5000)
 	e.w.unit("app-x-1.scope", "vpn.slice/app-x-1.scope", 5000) // юнит в группе рядом: не сообщается
 	flag := filepath.Join(t.TempDir(), "end")
-	res := e.runAsync("vpn", "--", "sh", "-c", "echo ready; while [ ! -e "+flag+" ]; do sleep 0.02; done")
+	res := e.runAsync("vpn", "--", "sh", "-c", untilFile(flag))
 	waitFor(t, "команда запущена", func() bool { return strings.Contains(e.out.String(), "ready") })
 	e.mgr.events <- userunit.UnitEvent{Name: "app-x-1.scope", New: true}
 	e.mgr.events <- userunit.UnitEvent{Name: unit, New: true}
